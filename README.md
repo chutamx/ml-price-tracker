@@ -1,6 +1,6 @@
 # ML Price Tracker — ¿Oferta Real o Marketing?
 
-[![CI](https://github.com/chutamx/ml-price-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/chutamx/ml-price-tracker/actions/workflows/ci.yml)
+[![CI / Deploy](https://github.com/chutamx/ml-price-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/chutamx/ml-price-tracker/actions/workflows/ci.yml)
 
 Rastreador de precios de Mercado Libre que construye su propio historial y emite un veredicto
 estadístico sobre cada "oferta" para no caer en las trampas de Black Friday, Buen Fin o Hot Sale.
@@ -8,9 +8,9 @@ estadístico sobre cada "oferta" para no caer en las trampas de Black Friday, Bu
 El sistema tiene cuatro módulos:
 
 1. **Extractor híbrido**: API oficial con OAuth (`MELI_ACCESS_TOKEN`) o scraping del HTML (JSON-LD + selectores Andes UI).
-2. **Base de datos SQLite**: guarda una serie de tiempo de precios por producto.
+2. **Base de datos SQLite**: serie de tiempo de precios. En local es un archivo SQLite; en Cloudflare es **D1** (SQLite administrado).
 3. **Motor de veredictos**: compara el precio actual contra la mediana histórica y los últimos 14 días.
-4. **Dashboard web** (FastAPI + Chart.js): un scheduler toma snapshots periódicos y la página se sincroniza sola.
+4. **Dashboard web** (FastAPI + Chart.js) con actualización periódica: APScheduler en local, **Cron Trigger** en Cloudflare.
 
 > **Limitación técnica:** Mercado Libre no expone un historial público de precios y desde 2025
 > restringe con OAuth 2.0 la mayoría de sus endpoints públicos (responde 403 sin token). Por eso el
@@ -29,35 +29,61 @@ El sistema tiene cuatro módulos:
 | **EN OBSERVACIÓN** | Menos de 5 registros o menos de 7 días de historial. | Aún no hay base suficiente. |
 
 La **mediana base** usa los últimos 90 días excluyendo la última semana (si hay ≥ 5 registros en esa
-ventana), para que una inflación previa al evento no contamine la referencia. Se usa la mediana y no el
-promedio porque es robusta ante picos artificiales.
+ventana), para que una inflación previa al evento no contamine la referencia.
 
-## Estructura
+## Arquitectura
+
+El mismo código corre en dos runtimes; solo cambian el almacenamiento, el cliente HTTP y el scheduler:
+
+| | Local (`uvicorn`) | Cloudflare Workers (Python/Pyodide) |
+|---|---|---|
+| Entrypoint | `src/server.py` | `src/worker.py` |
+| Base de datos | `SQLiteBackend` (archivo) | `D1Backend` (binding `DB`) |
+| HTTP | `httpx` | `fetch()` nativo (httpx no soporta TLS en Pyodide) |
+| Refresco periódico | APScheduler | Cron Trigger `17 */6 * * *` |
+| Dashboard | Ruta `/` de FastAPI | Workers Static Assets (`./static`) |
 
 ```
 ml-price-tracker/
-├── app.py                  # FastAPI, scheduler (APScheduler) y endpoints
-├── tracker.py              # SQLite, extractor API/HTML y motor de veredicto
-├── static/dashboard.html   # Frontend con Chart.js
-├── tests/                  # Pytest (sin red: todo el HTTP está simulado)
-├── requirements.txt
-├── requirements-dev.txt
+├── src/
+│   ├── app.py            # API FastAPI compartida (resuelve D1 o SQLite por request)
+│   ├── tracker.py        # Extractor, motor de veredicto, refresco y demos
+│   ├── storage.py        # SQLiteBackend / D1Backend + operaciones de negocio
+│   ├── http_client.py    # HttpxClient / WorkersFetchClient
+│   ├── server.py         # Servidor local (lifespan, APScheduler, dashboard)
+│   └── worker.py         # Entrypoint del Worker (fetch + scheduled)
+├── static/index.html     # Dashboard (Chart.js)
+├── migrations/           # Esquema SQL (D1 y SQLite local)
+├── scripts/smoke_test.sh # Smoke test usado por el CI contra ambos runtimes
+├── tests/                # Pytest; los tests de almacenamiento corren contra SQLite y un D1 simulado
+├── wrangler.jsonc        # Configuración del Worker (D1, cron, assets, vars)
+├── pyproject.toml        # Dependencias que pywrangler empaqueta en el Worker
+├── requirements-local.txt / requirements-dev.txt
 └── .github/workflows/ci.yml
 ```
 
-## Puesta en marcha
+## Ejecución local
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app:app --reload
+pip install -r requirements-local.txt
+uvicorn server:app --app-dir src --reload
 ```
 
-Abre <http://127.0.0.1:8000> y usa los botones **Demo** para ver al instante cómo el motor distingue
-una inflación previa de Black Friday de un mínimo histórico real, o pega una URL de Mercado Libre para
-empezar a monitorearla.
+Abre <http://127.0.0.1:8000> y usa los botones **Demo**, o pega una URL de Mercado Libre.
 
-### Variables de entorno
+### Probar el Worker en local (Pyodide + D1 local)
+
+Requiere Node 22 y [uv](https://docs.astral.sh/uv/) ≥ 0.13.4.
+
+```bash
+npm ci
+uv run pywrangler d1 migrations apply ml-price-tracker --local
+uv run pywrangler dev            # http://localhost:8787
+curl "http://localhost:8787/cdn-cgi/local/scheduled?cron=17+*/6+*+*+*"   # dispara el cron
+```
+
+### Variables de entorno (local)
 
 | Variable | Default | Descripción |
 |---|---|---|
@@ -67,8 +93,55 @@ empezar a monitorearla.
 | `REFRESH_DELAY_SECONDS` | `2` | Pausa entre productos durante el refresco (reduce bloqueos anti-bot). |
 | `ENABLE_SCHEDULER` | `1` | Pon `0` para desactivar el refresco automático. |
 
-> Si corres uvicorn con varios workers, cada uno levantará su propio scheduler; usa un solo worker o
-> `ENABLE_SCHEDULER=0` en los demás.
+En el Worker, `REFRESH_DELAY_SECONDS` y `MAX_REFRESH_PER_RUN` se definen en `vars` de
+`wrangler.jsonc`, y `MELI_ACCESS_TOKEN` es un *secret* (ver abajo).
+
+## Despliegue en Cloudflare Workers (automático desde GitHub Actions)
+
+El job **Deploy** del workflow corre en cada push a la rama por defecto (o manualmente con
+*Run workflow*) después de que pasen lint, tests y ambos smoke tests. Hace lo siguiente:
+
+1. Crea la base D1 `ml-price-tracker` si no existe e inyecta su ID en `wrangler.jsonc`.
+2. Aplica las migraciones de `migrations/` en D1 (`wrangler d1 migrations apply --remote`).
+3. Despliega el Worker con `pywrangler deploy` (código, dependencias, assets y Cron Trigger).
+4. Si existe el secret `MELI_ACCESS_TOKEN` en GitHub, lo copia como secret del Worker.
+5. Verifica `/healthz` y el dashboard en la URL `*.workers.dev`.
+
+Si faltan las credenciales, el job se omite con un aviso y el CI sigue en verde.
+
+### Secrets de GitHub (Settings → Secrets and variables → Actions)
+
+| Secret | Obligatorio | Valor |
+|---|---|---|
+| `CLOUDFLARE_API_TOKEN` | Sí | API token con los permisos de abajo. |
+| `CLOUDFLARE_ACCOUNT_ID` | Sí | ID de tu cuenta (Dashboard → Workers & Pages → panel derecho, *Account ID*). |
+| `MELI_ACCESS_TOKEN` | No | Token OAuth de Mercado Libre. |
+
+### Permisos del API token
+
+Créalo en **My Profile → API Tokens → Create Token → Create Custom Token**:
+
+| Tipo | Recurso | Permiso | Para qué |
+|---|---|---|---|
+| Account | **Workers Scripts** | **Edit** | Subir el Worker, sus secrets y el Cron Trigger. |
+| Account | **D1** | **Edit** | Crear la base, listar y aplicar migraciones. |
+| Account | Account Settings | Read | Que wrangler lea la cuenta y el subdominio `workers.dev`. |
+| User | User Details | Read | `wrangler whoami` (evita avisos de autenticación). |
+
+En **Account Resources** elige *Include → tu cuenta*. No hace falta ningún permiso de *Zone*
+(se publica en `workers.dev`). Si tu cuenta nunca ha usado Workers, entra una vez a
+**Workers & Pages** en el dashboard para que se cree tu subdominio `workers.dev`.
+
+### Límites a tener en cuenta en Cloudflare
+
+- **CPU**: el plan Free permite 10 ms de CPU por invocación. Python en Workers (Pyodide) es más
+  pesado que JS; el extractor usa una ruta rápida (JSON-LD por regex) para evitar parsear toda la
+  página, pero páginas grandes pueden exceder el límite (error 1102). El plan Workers Paid
+  (5 USD/mes) sube el límite a 30 s.
+- **Subrequests**: 50 por invocación en Free. Por eso el cron procesa como máximo
+  `MAX_REFRESH_PER_RUN` (40) productos por corrida, empezando por los menos recientes.
+- **Anti-bot**: las IPs de Cloudflare pueden ser bloqueadas por Mercado Libre con más facilidad que
+  una IP residencial. Con `MELI_ACCESS_TOKEN` se usa la API oficial (JSON pequeño, sin scraping).
 
 ## API
 
@@ -83,23 +156,21 @@ empezar a monitorearla.
 | `POST` | `/api/demo/{fake_bf\|real_deal}` | Genera 60 días de datos sintéticos. |
 | `GET` | `/healthz` | Health check. |
 
+> La API no tiene autenticación. Si publicas el Worker, considera protegerlo con
+> [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/).
+
 ## Desarrollo y CI
 
 ```bash
 pip install -r requirements-dev.txt
 ruff check . && ruff format --check .
-pytest --cov=tracker --cov=app
+pytest --cov=src
 ```
 
-El workflow `.github/workflows/ci.yml` corre en cada push y pull request:
-
-- **Lint**: `ruff check` y `ruff format --check`.
-- **Tests**: pytest en Python 3.11, 3.12 y 3.13 con cobertura mínima del 85 %.
-- **Smoke**: levanta uvicorn de verdad, verifica `/healthz`, el dashboard, los veredictos de ambas demos y que el scheduler arranque.
-
-## Recomendaciones para producción
-
-- Para decenas de productos sin bloqueos, registra una app en Mercado Libre Developers y define
-  `MELI_ACCESS_TOKEN` (los tokens expiran a las 6 h; renuévalos con el refresh token).
-- Las páginas de catálogo (`/p/...`) suelen requerir JavaScript: con token se consultan vía
-  `/products/{id}`; sin token puedes sustituir `httpx.get()` por Playwright en modo headless.
+| Job | Qué valida |
+|---|---|
+| **Lint** | `ruff check` y `ruff format --check`. |
+| **Tests** | pytest en Python 3.11, 3.12 y 3.13 (cobertura ≥ 85 %). Los tests de almacenamiento corren contra SQLite y un D1 simulado. |
+| **Smoke (uvicorn)** | Levanta el servidor local y corre `scripts/smoke_test.sh`. |
+| **Smoke (Worker)** | Levanta el Worker real con `pywrangler dev` (Pyodide + D1 local), corre el mismo smoke test y dispara el cron. |
+| **Deploy** | Solo en la rama por defecto: D1 + migraciones + `pywrangler deploy` + health check. |

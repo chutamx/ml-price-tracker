@@ -1,0 +1,8 @@
+{
+  "name": "ml-price-tracker",
+  "private": true,
+  "description": "Herramientas de despliegue a Cloudflare Workers (wrangler).",
+  "devDependencies": {
+    "wrangler": "4.168.0"
+  }
+}

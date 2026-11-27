@@ -1,12 +1,26 @@
 [project]
 name = "ml-price-tracker"
-version = "1.0.0"
+version = "2.0.0"
 description = "Rastreador de precios de Mercado Libre que distingue ofertas reales de descuentos inflados."
 requires-python = ">=3.11"
+# Dependencias que pywrangler empaqueta en el Worker (Pyodide). El servidor local usa
+# requirements.txt (añade uvicorn, httpx y apscheduler, que no hacen falta en Workers).
+dependencies = [
+    "fastapi>=0.115.0",
+    "beautifulsoup4>=4.12.3",
+]
+
+[dependency-groups]
+dev = [
+    "workers-py==1.17.9",
+    "workers-runtime-sdk==1.9.7",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100

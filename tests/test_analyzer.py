@@ -109,19 +109,19 @@ def test_fechas_sin_zona_horaria():
     ("scenario", "expected"),
     [("fake_bf", "MARKETING / OFERTA INFLADA"), ("real_deal", "OFERTA REAL (MÍNIMO HISTÓRICO)")],
 )
-def test_demo_scenarios(scenario, expected):
-    prod_id = tracker.seed_demo_data(scenario)
-    report = tracker.get_product_report(prod_id)
+async def test_demo_scenarios(storage, scenario, expected):
+    prod_id = await tracker.seed_demo_data(storage, scenario)
+    report = await tracker.get_product_report(storage, prod_id)
     assert report["analysis"]["verdict"] == expected
     assert len(report["history"]) == 61
 
 
-def test_demo_reseed_is_idempotent():
-    tracker.seed_demo_data("fake_bf")
-    prod_id = tracker.seed_demo_data("fake_bf")
-    assert len(tracker.get_product_report(prod_id)["history"]) == 61
+async def test_demo_reseed_is_idempotent(storage):
+    await tracker.seed_demo_data(storage, "fake_bf")
+    prod_id = await tracker.seed_demo_data(storage, "fake_bf")
+    assert len((await tracker.get_product_report(storage, prod_id))["history"]) == 61
 
 
 def test_demo_invalid_scenario():
     with pytest.raises(ValueError):
-        tracker.seed_demo_data("nope")
+        tracker.demo_points("nope")

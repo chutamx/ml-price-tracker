@@ -1,4 +1,4 @@
-name: CI
+name: CI / Deploy
 
 on:
   push:
@@ -11,7 +11,12 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # En la rama principal no se cancela nada para no cortar un deploy a medias.
+  cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+
+env:
+  UV_VERSION: "0.13.10"
+  NODE_VERSION: "22"
 
 jobs:
   lint:
@@ -23,7 +28,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements-dev.txt
+          cache-dependency-path: requirements-*.txt
       - run: pip install -r requirements-dev.txt
       - run: ruff check .
       - run: ruff format --check .
@@ -41,10 +46,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: requirements-dev.txt
+          cache-dependency-path: requirements-*.txt
       - run: pip install -r requirements-dev.txt
-      - name: Run pytest
-        run: pytest --cov=tracker --cov=app --cov-report=term-missing --cov-report=xml --cov-fail-under=85
+      - name: Run pytest (SQLite + D1 simulado)
+        run: pytest --cov=src --cov-report=term-missing --cov-report=xml --cov-fail-under=85
       - name: Upload coverage report
         if: matrix.python-version == '3.12'
         uses: actions/upload-artifact@v4
@@ -52,8 +57,8 @@ jobs:
           name: coverage-xml
           path: coverage.xml
 
-  smoke:
-    name: Smoke test (uvicorn)
+  smoke-local:
+    name: Smoke test (uvicorn + SQLite)
     runs-on: ubuntu-latest
     needs: test
     env:
@@ -65,11 +70,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements.txt
-      - run: pip install -r requirements.txt
+          cache-dependency-path: requirements-*.txt
+      - run: pip install -r requirements-local.txt
       - name: Start server
         run: |
-          uvicorn app:app --host 127.0.0.1 --port 8000 > uvicorn.log 2>&1 &
+          uvicorn server:app --app-dir src --host 127.0.0.1 --port 8000 > uvicorn.log 2>&1 &
           for i in $(seq 1 30); do
             curl -sf http://127.0.0.1:8000/healthz && exit 0
             sleep 1
@@ -77,14 +82,138 @@ jobs:
           cat uvicorn.log
           exit 1
       - name: Check endpoints and verdicts
-        run: |
-          set -euo pipefail
-          curl -sf http://127.0.0.1:8000/ | grep -q "ML Price Tracker"
-          verdict() { curl -sf -X POST "http://127.0.0.1:8000/api/demo/$1" | python -c "import sys, json; print(json.load(sys.stdin)['analysis']['verdict'])"; }
-          [ "$(verdict fake_bf)" = "MARKETING / OFERTA INFLADA" ]
-          [ "$(verdict real_deal)" = "OFERTA REAL (MÍNIMO HISTÓRICO)" ]
-          curl -sf http://127.0.0.1:8000/api/products | python -c "import sys, json; assert len(json.load(sys.stdin)) == 2"
-          grep -q "Scheduler activo" uvicorn.log
+        run: scripts/smoke_test.sh http://127.0.0.1:8000
+      - name: Scheduler started
+        run: grep -q "Scheduler activo" uvicorn.log
       - name: Server log
         if: always()
         run: cat uvicorn.log
+
+  smoke-worker:
+    name: Smoke test (Cloudflare Worker local + D1)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Apply D1 migrations (local)
+        run: uv run pywrangler d1 migrations apply ml-price-tracker --local
+      - name: Start pywrangler dev
+        run: |
+          uv run pywrangler dev --port 8787 > worker.log 2>&1 &
+          for i in $(seq 1 120); do
+            curl -sf http://127.0.0.1:8787/healthz && exit 0
+            sleep 2
+          done
+          cat worker.log
+          exit 1
+      - name: Check endpoints and verdicts (Pyodide + D1)
+        run: scripts/smoke_test.sh http://127.0.0.1:8787
+      - name: Trigger cron handler
+        run: |
+          curl -sf "http://127.0.0.1:8787/cdn-cgi/local/scheduled?cron=17+*/6+*+*+*"
+          sleep 3
+          grep -q "\[cron 17 \*/6 \* \* \*\]" worker.log
+      - name: Worker log
+        if: always()
+        run: cat worker.log
+
+  deploy:
+    name: Deploy a Cloudflare Workers
+    runs-on: ubuntu-latest
+    needs: [lint, smoke-local, smoke-worker]
+    if: >-
+      (github.event_name == 'push' &&
+       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+      github.event_name == 'workflow_dispatch'
+    environment:
+      name: cloudflare
+      url: ${{ steps.deploy.outputs.url }}
+    concurrency:
+      group: deploy-cloudflare
+      cancel-in-progress: false
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      HAS_CREDENTIALS: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+      D1_NAME: ml-price-tracker
+    steps:
+      - name: Check Cloudflare credentials
+        if: env.HAS_CREDENTIALS != 'true'
+        run: |
+          echo "::warning title=Deploy omitido::Faltan los secrets CLOUDFLARE_API_TOKEN y/o CLOUDFLARE_ACCOUNT_ID. Agrégalos en Settings → Secrets and variables → Actions."
+          echo "### ⚠️ Deploy omitido: faltan CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v4
+        if: env.HAS_CREDENTIALS == 'true'
+      - uses: actions/setup-node@v4
+        if: env.HAS_CREDENTIALS == 'true'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - if: env.HAS_CREDENTIALS == 'true'
+        run: npm ci
+      - uses: astral-sh/setup-uv@v6
+        if: env.HAS_CREDENTIALS == 'true'
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Ensure D1 database exists
+        if: env.HAS_CREDENTIALS == 'true'
+        run: |
+          set -euo pipefail
+          find_db() { npx wrangler d1 list --json | jq -r --arg n "$D1_NAME" '.[] | select(.name == $n) | .uuid'; }
+          DB_ID="$(find_db)"
+          if [ -z "$DB_ID" ]; then
+            echo "Creando base D1 '$D1_NAME'..."
+            npx wrangler d1 create "$D1_NAME" --update-config=false
+            DB_ID="$(find_db)"
+          fi
+          test -n "$DB_ID"
+          sed -i "s/00000000-0000-0000-0000-000000000000/$DB_ID/" wrangler.jsonc
+          grep -q "$DB_ID" wrangler.jsonc
+          echo "D1 '$D1_NAME' → $DB_ID"
+
+      - name: Apply D1 migrations (remote)
+        if: env.HAS_CREDENTIALS == 'true'
+        run: npx wrangler d1 migrations apply "$D1_NAME" --remote
+
+      - name: Deploy Worker
+        id: deploy
+        if: env.HAS_CREDENTIALS == 'true'
+        run: |
+          set -o pipefail
+          uv run pywrangler deploy 2>&1 | tee deploy.log
+          URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' deploy.log | head -n1 || true)"
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Sync MELI_ACCESS_TOKEN secret (opcional)
+        if: env.HAS_CREDENTIALS == 'true'
+        env:
+          MELI_ACCESS_TOKEN: ${{ secrets.MELI_ACCESS_TOKEN }}
+        run: |
+          if [ -n "$MELI_ACCESS_TOKEN" ]; then
+            printf '%s' "$MELI_ACCESS_TOKEN" | npx wrangler secret put MELI_ACCESS_TOKEN
+          else
+            echo "MELI_ACCESS_TOKEN no configurado: el Worker usará scraping HTML."
+          fi
+
+      - name: Post-deploy health check
+        if: env.HAS_CREDENTIALS == 'true' && steps.deploy.outputs.url != ''
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          for i in $(seq 1 10); do
+            curl -sf "$URL/healthz" && break
+            sleep 5
+          done
+          curl -sf "$URL/healthz"
+          curl -sf "$URL/" | grep -q "ML Price Tracker"
+          echo "### 🚀 Desplegado en $URL" >> "$GITHUB_STEP_SUMMARY"

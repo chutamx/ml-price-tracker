@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Smoke test de la API contra un servidor en marcha (uvicorn o pywrangler dev).
+# Uso: scripts/smoke_test.sh http://127.0.0.1:8000
+set -euo pipefail
+BASE="${1:?Uso: $0 <base_url>}"
+
+json_get() { python3 -c "import sys, json; d = json.load(sys.stdin); print($1)"; }
+
+curl -sf "$BASE/healthz" | grep -q '"ok"'
+curl -sf "$BASE/" | grep -q "ML Price Tracker"
+
+verdict() { curl -sf -X POST "$BASE/api/demo/$1" | json_get "d['analysis']['verdict']"; }
+[ "$(verdict fake_bf)" = "MARKETING / OFERTA INFLADA" ]
+[ "$(verdict real_deal)" = "OFERTA REAL (MÍNIMO HISTÓRICO)" ]
+
+[ "$(curl -sf "$BASE/api/products" | json_get 'len(d)')" = "2" ]
+[ "$(curl -sf "$BASE/api/products/MLMDEMO01" | json_get "len(d['history'])")" = "61" ]
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/products/NOPE")" = "404" ]
+[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/track" \
+      -H 'Content-Type: application/json' -d '{"url":"https://www.google.com/search"}')" = "400" ]
+curl -sf -X DELETE "$BASE/api/products/MLMDEMO02" > /dev/null
+[ "$(curl -sf "$BASE/api/products" | json_get 'len(d)')" = "1" ]
+
+echo "Smoke test OK contra $BASE"

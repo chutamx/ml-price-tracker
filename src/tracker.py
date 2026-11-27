@@ -1,29 +1,32 @@
-"""Persistencia (SQLite), extracción (API oficial / scraping HTML) y motor de veredicto.
+"""Extracción (API oficial / scraping HTML), motor de veredicto y orquestación.
 
 Mercado Libre no expone historial público de precios y desde 2025 restringe casi todos
-sus endpoints con OAuth 2.0, así que este módulo construye su propia serie de tiempo
+sus endpoints con OAuth 2.0, así que el sistema construye su propia serie de tiempo
 registrando cada producto periódicamente.
+
+Este módulo no conoce la base de datos ni el cliente HTTP concretos: recibe un ``Storage``
+(SQLite o D1) y un ``HttpClient`` (httpx o fetch de Workers), lo que permite ejecutar el
+mismo código con uvicorn o dentro de un Cloudflare Worker.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-import os
 import re
-import sqlite3
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from statistics import median
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx
 from bs4 import BeautifulSoup
+
+if TYPE_CHECKING:
+    from http_client import HttpClient
+    from storage import Storage
 
 logger = logging.getLogger("ml_tracker")
 
-DB_PATH = os.getenv("ML_TRACKER_DB", "ml_prices.db")
 MELI_API_BASE = "https://api.mercadolibre.com"
 DEMO_PREFIX = "MLMDEMO"
 
@@ -39,79 +42,21 @@ HEADERS = {
 # Prefijos de sitio de Mercado Libre. Restringirlos evita falsos positivos como
 # "pro-MAX-256-gb" en el slug de una URL de catálogo.
 SITE_IDS = (
-    "MLA",
-    "MLB",
-    "MLM",
-    "MLC",
-    "MCO",
-    "MLU",
-    "MPE",
-    "MLV",
-    "MEC",
-    "MBO",
-    "MPY",
-    "MCR",
-    "MPA",
-    "MGT",
-    "MHN",
-    "MNI",
-    "MSV",
-    "MRD",
-    "MCU",
-)
+    "MLA", "MLB", "MLM", "MLC", "MCO", "MLU", "MPE", "MLV", "MEC", "MBO",
+    "MPY", "MCR", "MPA", "MGT", "MHN", "MNI", "MSV", "MRD", "MCU",
+)  # fmt: skip
 _SITE_RE = "|".join(SITE_IDS)
 _CATALOG_ID_RE = re.compile(rf"/P/({_SITE_RE})(\d{{5,}})")
 _ITEM_ID_RE = re.compile(rf"(?<![A-Z0-9])({_SITE_RE})-?(\d{{6,}})")
+_JSON_LD_RE = re.compile(
+    r"<script[^>]*type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
+    re.IGNORECASE | re.DOTALL,
+)
+_PREVIOUS_PRICE_MARK = "andes-money-amount--previous"
 
 
 # ---------------------------------------------------------------------------
-# Base de datos
-# ---------------------------------------------------------------------------
-
-
-@contextmanager
-def _connect() -> Iterator[sqlite3.Connection]:
-    """Conexión con commit/rollback automático y cierre garantizado."""
-    with closing(sqlite3.connect(DB_PATH)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        with conn:
-            yield conn
-
-
-def init_db() -> None:
-    with _connect() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS products (
-                id TEXT PRIMARY KEY,
-                url TEXT NOT NULL,
-                title TEXT NOT NULL,
-                currency TEXT DEFAULT 'MXN',
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS price_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                product_id TEXT NOT NULL,
-                price REAL NOT NULL,
-                original_price REAL,
-                recorded_at TEXT NOT NULL,
-                FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
-            )
-            """
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_history_prod_date "
-            "ON price_history(product_id, recorded_at)"
-        )
-
-
-# ---------------------------------------------------------------------------
-# Extracción
+# Utilidades de extracción
 # ---------------------------------------------------------------------------
 
 
@@ -176,61 +121,14 @@ def _money_from_andes(el: Any) -> float | None:
     return value
 
 
-def _fetch_via_api(url: str, ml_id: str, token: str) -> dict[str, Any] | None:
-    """Consulta la API oficial. Devuelve None si no responde 200 para usar el fallback."""
-    headers = {"Authorization": f"Bearer {token}"}
-    catalog = is_catalog_url(url)
-    endpoint = f"{MELI_API_BASE}/{'products' if catalog else 'items'}/{ml_id}"
-    try:
-        resp = httpx.get(endpoint, headers=headers, timeout=15.0)
-    except httpx.HTTPError as exc:
-        logger.warning("API de ML no disponible para %s: %s", ml_id, exc)
-        return None
-    if resp.status_code != 200:
-        logger.warning("API de ML respondió %s para %s; usando scraping.", resp.status_code, ml_id)
-        return None
-
-    data = resp.json()
-    if catalog:
-        buy_box = data.get("buy_box_winner") or {}
-        price = _to_float(buy_box.get("price"))
-        if price is None:
-            return None
-        original = _to_float(buy_box.get("original_price"))
-        currency = buy_box.get("currency_id", "MXN")
-        title = data.get("name", ml_id)
-        permalink = data.get("permalink") or url
-    else:
-        price = _to_float(data.get("price"))
-        if price is None:
-            return None
-        original = _to_float(data.get("original_price"))
-        currency = data.get("currency_id", "MXN")
-        title = data.get("title", ml_id)
-        permalink = data.get("permalink") or url
-
-    return {
-        "id": ml_id,
-        "url": permalink,
-        "title": title,
-        "currency": currency,
-        "price": price,
-        "original_price": original if (original and original > price) else None,
-    }
-
-
-def _parse_product_html(html: str, ml_id: str) -> dict[str, Any]:
-    soup = BeautifulSoup(html, "html.parser")
-
+def _json_ld_product(blocks: list[str]) -> tuple[str | None, float | None, str | None]:
+    """Devuelve (título, precio, moneda) del primer objeto schema.org/Product."""
     title: str | None = None
     price: float | None = None
-    original_price: float | None = None
-    currency = "MXN"
-
-    # 1. JSON-LD estructurado (el más estable ante cambios de CSS)
-    for script in soup.find_all("script", type="application/ld+json"):
+    currency: str | None = None
+    for raw in blocks:
         try:
-            payload = json.loads(script.string or "")
+            payload = json.loads(raw)
         except (json.JSONDecodeError, TypeError):
             continue
         items = payload if isinstance(payload, list) else [payload]
@@ -247,23 +145,44 @@ def _parse_product_html(html: str, ml_id: str) -> dict[str, Any]:
                 offer_price = offers.get("price", offers.get("lowPrice"))
                 if price is None and offer_price is not None:
                     price = _to_float(offer_price)
-                currency = offers.get("priceCurrency", currency)
+                currency = currency or offers.get("priceCurrency")
+    return title, price, currency
 
-    # 2. Precio tachado (precio de lista anunciado por el vendedor)
-    original_price = _money_from_andes(soup.select_one("s.andes-money-amount--previous"))
 
-    # 3. Fallback de título y precio actual vía DOM
-    if not title:
-        h1 = soup.select_one("h1.ui-pdp-title")
-        title = h1.get_text(strip=True) if h1 else f"Producto {ml_id}"
+def _previous_price_fast(html: str) -> float | None:
+    """Localiza el precio tachado sin parsear toda la página (ahorra CPU en Workers)."""
+    idx = html.find(_PREVIOUS_PRICE_MARK)
+    if idx == -1:
+        return None
+    start = html.rfind("<s", 0, idx)
+    end = html.find("</s>", idx)
+    if start == -1 or end == -1 or end - start > 5000:
+        return None
+    snippet = BeautifulSoup(html[start : end + 4], "html.parser")
+    return _money_from_andes(snippet.select_one(f"s.{_PREVIOUS_PRICE_MARK}"))
 
-    if price is None:
-        price = _money_from_andes(soup.select_one(".ui-pdp-price__second-line .andes-money-amount"))
 
-    if price is None:
-        meta = soup.select_one('meta[itemprop="price"]')
-        if meta and meta.get("content"):
-            price = _to_float(meta["content"])
+def _parse_product_html(html: str, ml_id: str) -> dict[str, Any]:
+    # Ruta rápida: JSON-LD por regex + fragmento del precio tachado. Solo si falta algo
+    # se construye el árbol DOM completo (costoso en CPU dentro de Pyodide).
+    title, price, currency = _json_ld_product(_JSON_LD_RE.findall(html))
+    original_price = _previous_price_fast(html)
+
+    if title is None or price is None:
+        soup = BeautifulSoup(html, "html.parser")
+        if title is None:
+            h1 = soup.select_one("h1.ui-pdp-title")
+            title = h1.get_text(strip=True) if h1 else f"Producto {ml_id}"
+        if price is None:
+            price = _money_from_andes(
+                soup.select_one(".ui-pdp-price__second-line .andes-money-amount")
+            )
+        if price is None:
+            meta = soup.select_one('meta[itemprop="price"]')
+            if meta and meta.get("content"):
+                price = _to_float(meta["content"])
+        if original_price is None:
+            original_price = _money_from_andes(soup.select_one(f"s.{_PREVIOUS_PRICE_MARK}"))
 
     if price is None:
         raise RuntimeError(
@@ -273,105 +192,110 @@ def _parse_product_html(html: str, ml_id: str) -> dict[str, Any]:
 
     return {
         "title": title,
-        "currency": currency,
+        "currency": currency or "MXN",
         "price": price,
         "original_price": original_price if (original_price and original_price > price) else None,
     }
 
 
-def fetch_ml_product(url: str) -> dict[str, Any]:
+async def _fetch_via_api(
+    http: HttpClient, url: str, ml_id: str, token: str
+) -> dict[str, Any] | None:
+    """Consulta la API oficial. Devuelve None si no responde 200 para usar el fallback."""
+    catalog = is_catalog_url(url)
+    endpoint = f"{MELI_API_BASE}/{'products' if catalog else 'items'}/{ml_id}"
+    try:
+        resp = await http.get(endpoint, headers={"Authorization": f"Bearer {token}"}, timeout=15.0)
+    except Exception as exc:  # noqa: BLE001 - cualquier fallo de red activa el fallback
+        logger.warning("API de ML no disponible para %s: %s", ml_id, exc)
+        return None
+    if resp.status != 200:
+        logger.warning("API de ML respondió %s para %s; usando scraping.", resp.status, ml_id)
+        return None
+
+    data = resp.json()
+    if catalog:
+        buy_box = data.get("buy_box_winner") or {}
+        price = _to_float(buy_box.get("price"))
+        original = _to_float(buy_box.get("original_price"))
+        currency = buy_box.get("currency_id", "MXN")
+        title = data.get("name", ml_id)
+    else:
+        price = _to_float(data.get("price"))
+        original = _to_float(data.get("original_price"))
+        currency = data.get("currency_id", "MXN")
+        title = data.get("title", ml_id)
+    if price is None:
+        return None
+
+    return {
+        "id": ml_id,
+        "url": data.get("permalink") or url,
+        "title": title,
+        "currency": currency,
+        "price": price,
+        "original_price": original if (original and original > price) else None,
+    }
+
+
+async def fetch_ml_product(url: str, http: HttpClient, token: str | None = None) -> dict[str, Any]:
     """Obtiene datos del producto vía API oficial (si hay token) o scraping HTML."""
     url = (url or "").strip()
     ml_id = extract_ml_id(url)
 
-    token = os.getenv("MELI_ACCESS_TOKEN", "").strip()
     if token:
-        api_data = _fetch_via_api(url, ml_id, token)
+        api_data = await _fetch_via_api(http, url, ml_id, token.strip())
         if api_data:
             return api_data
 
-    resp = httpx.get(url, headers=HEADERS, follow_redirects=True, timeout=20.0)
+    resp = await http.get(url, headers=HEADERS, timeout=20.0)
     resp.raise_for_status()
     parsed = _parse_product_html(resp.text, ml_id)
-    return {"id": ml_id, "url": str(resp.url), **parsed}
+    return {"id": ml_id, "url": resp.url, **parsed}
 
 
 # ---------------------------------------------------------------------------
-# Persistencia de snapshots y consultas
+# Reportes y refresco periódico
 # ---------------------------------------------------------------------------
 
 
-def save_snapshot(product: dict[str, Any], recorded_at: str | None = None) -> None:
-    now_iso = recorded_at or datetime.now(UTC).isoformat()
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO products (id, url, title, currency, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                url = excluded.url,
-                currency = excluded.currency
-            """,
-            (product["id"], product["url"], product["title"], product["currency"], now_iso),
-        )
-        conn.execute(
-            """
-            INSERT INTO price_history (product_id, price, original_price, recorded_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (product["id"], product["price"], product.get("original_price"), now_iso),
-        )
+async def get_product_report(storage: Storage, product_id: str) -> dict[str, Any] | None:
+    product = await storage.get_product(product_id)
+    if not product:
+        return None
+    history = await storage.get_history(product_id)
+    return {"product": product, "history": history, "analysis": analyze_offer(history)}
 
 
-def get_product_report(product_id: str) -> dict[str, Any] | None:
-    with _connect() as conn:
-        prod = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
-        if not prod:
-            return None
-        rows = conn.execute(
-            """
-            SELECT price, original_price, recorded_at
-            FROM price_history
-            WHERE product_id = ?
-            ORDER BY recorded_at ASC
-            """,
-            (product_id,),
-        ).fetchall()
+async def refresh_all_products(
+    storage: Storage,
+    http: HttpClient,
+    token: str | None = None,
+    delay_seconds: float = 2.0,
+    max_products: int | None = None,
+) -> dict[str, int]:
+    """Toma un snapshot de cada producto real (no demos), empezando por el menos reciente.
 
-    history = [dict(r) for r in rows]
-    return {
-        "product": dict(prod),
-        "history": history,
-        "analysis": analyze_offer(history),
-    }
+    ``max_products`` limita cuántos se procesan por ejecución (los Workers tienen un tope
+    de subrequests por invocación); el resto se toma en la siguiente corrida.
+    """
+    items = [p for p in await storage.list_products() if not p["id"].startswith(DEMO_PREFIX)]
+    items.sort(key=lambda p: p.get("last_checked") or "")
+    if max_products is not None and max_products > 0:
+        items = items[:max_products]
 
-
-def list_products() -> list[dict[str, Any]]:
-    with _connect() as conn:
-        rows = conn.execute(
-            """
-            SELECT p.id, p.title, p.url, p.currency, p.created_at,
-                   (SELECT price FROM price_history h
-                    WHERE h.product_id = p.id
-                    ORDER BY h.recorded_at DESC LIMIT 1) AS latest_price,
-                   (SELECT recorded_at FROM price_history h
-                    WHERE h.product_id = p.id
-                    ORDER BY h.recorded_at DESC LIMIT 1) AS last_checked,
-                   (SELECT COUNT(*) FROM price_history h
-                    WHERE h.product_id = p.id) AS points
-            FROM products p
-            ORDER BY p.created_at DESC
-            """
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
-def delete_product(product_id: str) -> bool:
-    with _connect() as conn:
-        conn.execute("DELETE FROM price_history WHERE product_id = ?", (product_id,))
-        cur = conn.execute("DELETE FROM products WHERE id = ?", (product_id,))
-        return cur.rowcount > 0
+    ok = failed = 0
+    for i, item in enumerate(items):
+        if i and delay_seconds > 0:
+            await asyncio.sleep(delay_seconds)  # pausa cortés para reducir bloqueos anti-bot
+        try:
+            await storage.save_snapshot(await fetch_ml_product(item["url"], http, token))
+            ok += 1
+        except Exception as exc:  # noqa: BLE001 - un producto fallido no debe frenar al resto
+            failed += 1
+            logger.warning("Fallo actualizando %s: %s", item["id"], exc)
+    logger.info("Refresco completado: %s ok, %s con error.", ok, failed)
+    return {"updated": ok, "failed": failed}
 
 
 # ---------------------------------------------------------------------------
@@ -515,17 +439,21 @@ def analyze_offer(history: list[dict[str, Any]]) -> dict[str, Any]:
 DEMO_SCENARIOS = ("fake_bf", "real_deal")
 
 
-def seed_demo_data(scenario: str) -> str:
+def demo_points(
+    scenario: str, now: datetime | None = None
+) -> tuple[dict[str, Any], list[tuple[str, float, float | None]]]:
     """Genera 60 días de historial realista para probar el motor al instante."""
     if scenario not in DEMO_SCENARIOS:
         raise ValueError(f"Escenario inválido: {scenario}")
 
-    now = datetime.now(UTC)
+    now = now or datetime.now(UTC)
     points: list[tuple[str, float, float | None]] = []
     if scenario == "fake_bf":
-        prod_id = f"{DEMO_PREFIX}01"
-        title = "[DEMO] Audífonos inalámbricos premium (Trampa Black Friday)"
-        base_url = "https://www.mercadolibre.com.mx/demo-black-friday"
+        product = {
+            "id": f"{DEMO_PREFIX}01",
+            "title": "[DEMO] Audífonos inalámbricos premium (Trampa Black Friday)",
+            "url": "https://www.mercadolibre.com.mx/demo-black-friday",
+        }
         for day in range(60, -1, -1):
             dt = (now - timedelta(days=day)).isoformat()
             if day > 12:
@@ -538,9 +466,11 @@ def seed_demo_data(scenario: str) -> str:
                 price, orig = 5399.0, 7499.0
             points.append((dt, price, orig))
     else:
-        prod_id = f"{DEMO_PREFIX}02"
-        title = '[DEMO] Monitor gamer 27" (Oferta Real)'
-        base_url = "https://www.mercadolibre.com.mx/demo-oferta-real"
+        product = {
+            "id": f"{DEMO_PREFIX}02",
+            "title": '[DEMO] Monitor gamer 27" (Oferta Real)',
+            "url": "https://www.mercadolibre.com.mx/demo-oferta-real",
+        }
         for day in range(60, -1, -1):
             dt = (now - timedelta(days=day)).isoformat()
             if day > 2:
@@ -549,17 +479,12 @@ def seed_demo_data(scenario: str) -> str:
                 price, orig = 4699.0, 6299.0
             points.append((dt, price, orig))
 
-    delete_product(prod_id)
-    for dt, price, orig in points:
-        save_snapshot(
-            {
-                "id": prod_id,
-                "url": base_url,
-                "title": title,
-                "currency": "MXN",
-                "price": price,
-                "original_price": orig,
-            },
-            recorded_at=dt,
-        )
-    return prod_id
+    product["currency"] = "MXN"
+    return product, points
+
+
+async def seed_demo_data(storage: Storage, scenario: str) -> str:
+    product, points = demo_points(scenario)
+    await storage.delete_product(product["id"])
+    await storage.save_snapshots(product, points)
+    return product["id"]

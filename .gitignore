@@ -10,3 +10,13 @@ venv/
 .coverage
 coverage.xml
 htmlcov/
+
+# Cloudflare Workers / pywrangler
+node_modules/
+.wrangler/
+.venv-workers/
+python_modules/
+pylock.toml
+uv.lock
+.dev.vars
+.venv-pw/

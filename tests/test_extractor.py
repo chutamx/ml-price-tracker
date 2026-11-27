@@ -1,12 +1,14 @@
 from pathlib import Path
 
-import httpx
 import pytest
+from conftest import FakeHttp
 
-import tracker
+from http_client import HttpError
 from tracker import _parse_price_text, extract_ml_id, fetch_ml_product
 
 FIXTURES = Path(__file__).parent / "fixtures"
+URL = "https://articulo.mercadolibre.com.mx/MLM-1234567890-audifonos-_JM"
+API_ITEM = "https://api.mercadolibre.com/items/MLM1234567890"
 
 
 @pytest.mark.parametrize(
@@ -55,24 +57,9 @@ def test_extract_ml_id_invalid(url):
         extract_ml_id(url)
 
 
-def _fake_get(responses, calls):
-    def fake_get(url, **kwargs):
-        calls.append((url, kwargs))
-        status, body = responses[url] if url in responses else responses["*"]
-        if isinstance(body, dict):
-            return httpx.Response(status, json=body, request=httpx.Request("GET", url))
-        return httpx.Response(status, text=body, request=httpx.Request("GET", url))
-
-    return fake_get
-
-
-URL = "https://articulo.mercadolibre.com.mx/MLM-1234567890-audifonos-_JM"
-
-
-def test_scraping_json_ld(monkeypatch, product_html):
-    calls = []
-    monkeypatch.setattr(tracker.httpx, "get", _fake_get({"*": (200, product_html)}, calls))
-    product = fetch_ml_product(URL)
+async def test_scraping_json_ld_fast_path(product_html):
+    http = FakeHttp({"*": (200, product_html)})
+    product = await fetch_ml_product(URL, http)
     assert product == {
         "id": "MLM1234567890",
         "url": URL,
@@ -81,35 +68,37 @@ def test_scraping_json_ld(monkeypatch, product_html):
         "price": 5399.0,
         "original_price": 7499.0,
     }
-    assert len(calls) == 1  # sin token no se toca la API
+    assert len(http.calls) == 1  # sin token no se toca la API
+    assert "Mozilla" in http.calls[0][1]["User-Agent"]
 
 
-def test_scraping_dom_fallback_with_cents(monkeypatch):
+async def test_scraping_dom_fallback_with_cents():
     html = (FIXTURES / "product_page_dom_only.html").read_text(encoding="utf-8")
-    monkeypatch.setattr(tracker.httpx, "get", _fake_get({"*": (200, html)}, []))
-    product = fetch_ml_product(URL)
+    product = await fetch_ml_product(URL, FakeHttp({"*": (200, html)}))
     assert product["title"] == "Monitor 27 Pulgadas"
     assert product["price"] == 10499.5
     assert product["original_price"] == 12999.0
 
 
-def test_scraping_without_price_raises(monkeypatch):
-    monkeypatch.setattr(
-        tracker.httpx, "get", _fake_get({"*": (200, "<html><body>captcha</body></html>")}, [])
-    )
+async def test_scraping_meta_itemprop_fallback():
+    html = '<html><head><meta itemprop="price" content="1499.00"></head><body></body></html>'
+    product = await fetch_ml_product(URL, FakeHttp({"*": (200, html)}))
+    assert product["price"] == 1499.0
+    assert product["title"] == "Producto MLM1234567890"
+
+
+async def test_scraping_without_price_raises():
+    http = FakeHttp({"*": (200, "<html><body>captcha</body></html>")})
     with pytest.raises(RuntimeError, match="No se pudo extraer el precio"):
-        fetch_ml_product(URL)
+        await fetch_ml_product(URL, http)
 
 
-def test_scraping_http_error(monkeypatch):
-    monkeypatch.setattr(tracker.httpx, "get", _fake_get({"*": (403, "forbidden")}, []))
-    with pytest.raises(httpx.HTTPStatusError):
-        fetch_ml_product(URL)
+async def test_scraping_http_error():
+    with pytest.raises(HttpError, match="HTTP 403"):
+        await fetch_ml_product(URL, FakeHttp({"*": (403, "forbidden")}))
 
 
-def test_api_item_with_token(monkeypatch):
-    monkeypatch.setenv("MELI_ACCESS_TOKEN", "APP_USR-test")
-    calls = []
+async def test_api_item_with_token():
     api_body = {
         "title": "Audífonos API",
         "price": 4999,
@@ -117,35 +106,30 @@ def test_api_item_with_token(monkeypatch):
         "currency_id": "MXN",
         "permalink": URL,
     }
-    responses = {"https://api.mercadolibre.com/items/MLM1234567890": (200, api_body)}
-    monkeypatch.setattr(tracker.httpx, "get", _fake_get(responses, calls))
-    product = fetch_ml_product(URL)
+    http = FakeHttp({API_ITEM: (200, api_body)})
+    product = await fetch_ml_product(URL, http, token=" APP_USR-test ")
     assert product["title"] == "Audífonos API"
     assert product["price"] == 4999.0
     assert product["original_price"] == 6999.0
-    assert calls[0][1]["headers"]["Authorization"] == "Bearer APP_USR-test"
+    assert http.calls[0][1]["Authorization"] == "Bearer APP_USR-test"
 
 
-def test_api_catalog_with_token(monkeypatch):
-    monkeypatch.setenv("MELI_ACCESS_TOKEN", "APP_USR-test")
+async def test_api_catalog_with_token():
     url = "https://www.mercadolibre.com.mx/iphone-15-pro-max/p/MLM27172670"
     body = {"name": "iPhone 15", "buy_box_winner": {"price": 20999, "currency_id": "MXN"}}
-    responses = {"https://api.mercadolibre.com/products/MLM27172670": (200, body)}
-    monkeypatch.setattr(tracker.httpx, "get", _fake_get(responses, []))
-    product = fetch_ml_product(url)
+    http = FakeHttp({"https://api.mercadolibre.com/products/MLM27172670": (200, body)})
+    product = await fetch_ml_product(url, http, token="APP_USR-test")
     assert product["id"] == "MLM27172670"
     assert product["price"] == 20999.0
     assert product["original_price"] is None
 
 
-def test_api_403_falls_back_to_scraping(monkeypatch, product_html):
-    monkeypatch.setenv("MELI_ACCESS_TOKEN", "expired")
-    calls = []
-    responses = {
-        "https://api.mercadolibre.com/items/MLM1234567890": (403, {"message": "forbidden"}),
-        "*": (200, product_html),
-    }
-    monkeypatch.setattr(tracker.httpx, "get", _fake_get(responses, calls))
-    product = fetch_ml_product(URL)
+@pytest.mark.parametrize(
+    "api_response",
+    [(403, {"message": "forbidden"}), (200, {"title": "sin precio"}), (0, OSError("timeout"))],
+)
+async def test_api_failure_falls_back_to_scraping(product_html, api_response):
+    http = FakeHttp({API_ITEM: api_response, "*": (200, product_html)})
+    product = await fetch_ml_product(URL, http, token="expired")
     assert product["price"] == 5399.0
-    assert [c[0] for c in calls] == ["https://api.mercadolibre.com/items/MLM1234567890", URL]
+    assert [c[0] for c in http.calls] == [API_ITEM, URL]
