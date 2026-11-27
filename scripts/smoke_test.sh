@@ -6,8 +6,11 @@ BASE="${1:?Uso: $0 <base_url>}"
 
 json_get() { python3 -c "import sys, json; d = json.load(sys.stdin); print($1)"; }
 
-curl -sf "$BASE/healthz" | grep -q '"ok"'
-curl -sf "$BASE/" | grep -q "ML Price Tracker"
+# Se guarda la respuesta antes de buscar: con pipefail, `curl | grep -q` falla
+# aleatoriamente (grep cierra el pipe al encontrar el texto y curl sale con SIGPIPE).
+contains() { local body; body="$(curl -sf "$1")"; [[ "$body" == *"$2"* ]]; }
+contains "$BASE/healthz" '"ok"'
+contains "$BASE/" "ML Price Tracker"
 
 verdict() { curl -sf -X POST "$BASE/api/demo/$1" | json_get "d['analysis']['verdict']"; }
 [ "$(verdict fake_bf)" = "MARKETING / OFERTA INFLADA" ]
