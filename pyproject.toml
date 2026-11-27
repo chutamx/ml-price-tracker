@@ -1,0 +1,17 @@
+[project]
+name = "ml-price-tracker"
+version = "1.0.0"
+description = "Rastreador de precios de Mercado Libre que distingue ofertas reales de descuentos inflados."
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]

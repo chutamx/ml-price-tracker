@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ML Price Tracker — Detector de Ofertas Reales</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.6/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #e2e8f0; --muted: #94a3b8;
+      --accent: #3b82f6;
+    }
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px 16px; }
+    .container { max-width: 1040px; margin: auto; }
+    h1 { margin-top: 0; font-size: 1.6rem; }
+    h2 { font-size: 1.15rem; }
+    .card { background: var(--card); border-radius: 12px; padding: 20px; margin-bottom: 20px; border: 1px solid var(--border); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input { flex: 1; min-width: 0; padding: 12px; border-radius: 8px; border: 1px solid #475569; background: var(--bg); color: #fff; }
+    button { padding: 11px 16px; border-radius: 8px; border: none; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+    button.secondary { background: var(--border); }
+    button.danger-btn { background: #7f1d1d; }
+    button:disabled { opacity: 0.5; cursor: wait; }
+    button:hover:not(:disabled) { opacity: 0.9; }
+    .badge { display: inline-block; padding: 6px 12px; border-radius: 999px; font-weight: 700; font-size: 0.85rem; white-space: nowrap; }
+    .success { background: #14532d; color: #86efac; }
+    .danger { background: #7f1d1d; color: #fca5a5; }
+    .warning { background: #78350f; color: #fde68a; }
+    .info, .neutral { background: var(--border); color: #cbd5e1; }
+    .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 16px 0; }
+    .metric { background: var(--bg); padding: 12px; border-radius: 8px; }
+    .metric small { color: var(--muted); display: block; margin-bottom: 4px; }
+    .metric strong { font-size: 1.1rem; font-variant-numeric: tabular-nums; }
+    .error { color: #fca5a5; margin-top: 10px; min-height: 1.2em; }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+    tr.clickable { cursor: pointer; }
+    tr.clickable:hover { background: rgba(59,130,246,0.08); }
+    tr.active { background: rgba(59,130,246,0.15); }
+    .table-wrap { overflow-x: auto; }
+    a { color: #93c5fd; }
+    .chart-wrap { position: relative; height: 320px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>ML Price Tracker — ¿Oferta Real o Marketing?</h1>
+
+    <div class="card">
+      <div class="row">
+        <input id="urlInput" type="url" placeholder="Pega la URL de Mercado Libre (ej. https://www.mercadolibre.com.mx/...)" />
+        <button id="trackBtn" onclick="trackUrl()">Analizar / Monitorear</button>
+      </div>
+      <div class="row" style="margin-top: 10px;">
+        <button class="secondary" onclick="loadDemo('fake_bf')">Demo: Trampa Black Friday</button>
+        <button class="secondary" onclick="loadDemo('real_deal')">Demo: Oferta Real</button>
+      </div>
+      <div id="errorBox" class="error"></div>
+    </div>
+
+    <div id="resultCard" class="card" style="display:none;">
+      <div class="row" style="justify-content:space-between;">
+        <h2 id="prodTitle" style="margin:0;"></h2>
+        <span id="verdictBadge" class="badge"></span>
+      </div>
+      <div class="muted" id="prodMeta" style="margin-top:6px;"></div>
+      <div class="metrics" id="metricsGrid"></div>
+      <ul id="reasonsList"></ul>
+      <div class="chart-wrap"><canvas id="priceChart"></canvas></div>
+      <div class="row" style="margin-top: 14px;">
+        <button class="secondary" id="refreshBtn" onclick="refreshCurrent()">Actualizar precio ahora</button>
+        <button class="danger-btn" onclick="deleteCurrent()">Dejar de monitorear</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">Productos monitoreados</h2>
+        <span class="muted" id="lastSync"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Producto</th><th>Último precio</th><th>Registros</th><th>Última revisión</th></tr></thead>
+          <tbody id="productsBody"><tr><td colspan="4" class="muted">Cargando…</td></tr></tbody>
+        </table>
+      </div>
+      <p class="muted">El servidor toma un snapshot de cada producto periódicamente (por defecto cada 6 h). Esta página se sincroniza sola cada minuto.</p>
+    </div>
+  </div>
+
+  <script>
+    const POLL_MS = 60_000;
+    let chart = null;
+    let currentId = null;
+
+    const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+    const money = (v) => (typeof v === "number") ? "$" + v.toLocaleString("es-MX", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "—";
+    const fmtDate = (iso) => iso ? new Date(iso).toLocaleString("es-MX", { dateStyle: "short", timeStyle: "short" }) : "—";
+    const showError = (msg) => { document.getElementById("errorBox").textContent = msg || ""; };
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `Error ${res.status}`);
+      return data;
+    }
+
+    async function trackUrl() {
+      const url = document.getElementById("urlInput").value.trim();
+      showError("");
+      if (!url) return;
+      const btn = document.getElementById("trackBtn");
+      btn.disabled = true;
+      try {
+        const data = await api("/api/track", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url })
+        });
+        renderReport(data);
+        document.getElementById("urlInput").value = "";
+      } catch (e) {
+        showError(e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function loadDemo(scenario) {
+      showError("");
+      try {
+        renderReport(await api(`/api/demo/${scenario}`, { method: "POST" }));
+      } catch (e) { showError(e.message); }
+    }
+
+    async function openProduct(id) {
+      showError("");
+      try { renderReport(await api(`/api/products/${encodeURIComponent(id)}`)); }
+      catch (e) { showError(e.message); }
+    }
+
+    async function refreshCurrent() {
+      if (!currentId) return;
+      const btn = document.getElementById("refreshBtn");
+      btn.disabled = true; showError("");
+      try {
+        renderReport(await api(`/api/products/${encodeURIComponent(currentId)}/refresh`, { method: "POST" }));
+      } catch (e) { showError(e.message); }
+      finally { btn.disabled = false; }
+    }
+
+    async function deleteCurrent() {
+      if (!currentId || !confirm("¿Eliminar este producto y todo su historial?")) return;
+      try {
+        await api(`/api/products/${encodeURIComponent(currentId)}`, { method: "DELETE" });
+        currentId = null;
+        document.getElementById("resultCard").style.display = "none";
+        loadProducts();
+      } catch (e) { showError(e.message); }
+    }
+
+    async function loadProducts() {
+      try {
+        const items = await api("/api/products");
+        const body = document.getElementById("productsBody");
+        if (!items.length) {
+          body.innerHTML = `<tr><td colspan="4" class="muted">Aún no hay productos. Pega una URL o prueba una demo.</td></tr>`;
+        } else {
+          body.innerHTML = items.map(p => `
+            <tr class="clickable ${p.id === currentId ? "active" : ""}" data-id="${esc(p.id)}">
+              <td>${esc(p.title)}<div class="muted">${esc(p.id)}</div></td>
+              <td class="num">${money(p.latest_price)} ${esc(p.currency)}</td>
+              <td class="num">${esc(p.points)}</td>
+              <td class="num">${fmtDate(p.last_checked)}</td>
+            </tr>`).join("");
+          body.querySelectorAll("tr.clickable").forEach(tr => tr.addEventListener("click", () => openProduct(tr.dataset.id)));
+        }
+        document.getElementById("lastSync").textContent = "Sincronizado " + new Date().toLocaleTimeString("es-MX");
+      } catch (e) {
+        document.getElementById("lastSync").textContent = "Sin conexión con el servidor";
+      }
+    }
+
+    function renderReport(data) {
+      currentId = data.product.id;
+      document.getElementById("resultCard").style.display = "block";
+      document.getElementById("prodTitle").textContent = data.product.title;
+      const isDemo = currentId.startsWith("MLMDEMO");
+      document.getElementById("prodMeta").innerHTML = isDemo
+        ? "Producto de demostración (datos sintéticos)"
+        : `<a href="${esc(data.product.url)}" target="_blank" rel="noopener noreferrer">Ver en Mercado Libre</a> · ${esc(data.product.id)}`;
+      document.getElementById("refreshBtn").style.display = isDemo ? "none" : "";
+
+      const a = data.analysis;
+      const badge = document.getElementById("verdictBadge");
+      badge.textContent = a.verdict;
+      badge.className = `badge ${a.severity}`;
+
+      const cur = esc(data.product.currency);
+      document.getElementById("metricsGrid").innerHTML = `
+        <div class="metric"><small>Precio actual</small><strong>${money(a.current_price)} ${cur}</strong></div>
+        <div class="metric"><small>Mediana histórica</small><strong>${money(a.median_price)} ${cur}</strong></div>
+        <div class="metric"><small>Mínimo / Máximo</small><strong>${money(a.min_price)} / ${money(a.max_price)}</strong></div>
+        <div class="metric"><small>Descuento anunciado vs. real</small><strong>${a.claimed_discount_pct ?? 0}% vs. ${a.real_discount_pct ?? 0}%</strong></div>
+        <div class="metric"><small>Historial</small><strong>${a.data_points ?? 0} registros · ${a.days_tracked ?? 0} días</strong></div>
+      `;
+
+      document.getElementById("reasonsList").innerHTML = (a.reasons || []).map(r => `<li>${esc(r)}</li>`).join("");
+
+      const labels = data.history.map(h => fmtDate(h.recorded_at));
+      const prices = data.history.map(h => h.price);
+      const origPrices = data.history.map(h => h.original_price);
+      const medianLine = data.history.map(() => a.median_price);
+
+      loadProducts(); // refresca la tabla y resalta el producto activo
+      if (typeof Chart === "undefined") return; // CDN no disponible: se muestra todo menos la gráfica
+      if (chart) chart.destroy();
+      chart = new Chart(document.getElementById("priceChart"), {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            { label: "Precio real", data: prices, borderColor: "#38bdf8", backgroundColor: "rgba(56,189,248,0.12)", fill: true, tension: 0.2, pointRadius: 2 },
+            { label: "Precio tachado (lista)", data: origPrices, borderColor: "#f87171", borderDash: [6, 4], spanGaps: false, tension: 0.1, pointRadius: 3 },
+            { label: "Mediana histórica", data: medianLine, borderColor: "#4ade80", borderDash: [3, 3], pointRadius: 0 }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: {
+            legend: { labels: { color: "#e2e8f0" } },
+            tooltip: { callbacks: { label: (ctx) => `${ctx.dataset.label}: ${money(ctx.parsed.y)}` } }
+          },
+          scales: {
+            x: { ticks: { color: "#94a3b8", maxTicksLimit: 10 } },
+            y: { ticks: { color: "#94a3b8", callback: (v) => money(v) } }
+          }
+        }
+      });
+    }
+
+    async function poll() {
+      await loadProducts();
+      if (currentId) {
+        try {
+          const data = await api(`/api/products/${encodeURIComponent(currentId)}`);
+          // Solo re-renderiza si llegaron snapshots nuevos (evita parpadeo de la gráfica)
+          if (!chart || data.history.length !== chart.data.labels.length) renderReport(data);
+        } catch (_) { /* producto eliminado o servidor caído: se ignora */ }
+      }
+    }
+
+    document.getElementById("urlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") trackUrl(); });
+    loadProducts();
+    setInterval(poll, POLL_MS);
+  </script>
+</body>
+</html>
