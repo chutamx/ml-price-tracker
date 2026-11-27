@@ -195,3 +195,42 @@ class Storage:
             ]
         )
         return True
+
+    # -- Tokens OAuth ---------------------------------------------------------
+
+    async def get_oauth_token(self, provider: str) -> dict[str, Any] | None:
+        rows = await self.backend.fetch_all(
+            "SELECT * FROM oauth_tokens WHERE provider = ?", (provider,)
+        )
+        return rows[0] if rows else None
+
+    async def save_oauth_token(self, provider: str, token: dict[str, Any]) -> None:
+        await self.backend.execute(
+            """
+            INSERT INTO oauth_tokens
+                (provider, access_token, refresh_token, expires_at, user_id, nickname, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(provider) DO UPDATE SET
+                access_token = excluded.access_token,
+                refresh_token = excluded.refresh_token,
+                expires_at = excluded.expires_at,
+                user_id = COALESCE(excluded.user_id, oauth_tokens.user_id),
+                nickname = COALESCE(excluded.nickname, oauth_tokens.nickname),
+                updated_at = excluded.updated_at
+            """,
+            (
+                provider,
+                token["access_token"],
+                token.get("refresh_token"),
+                token["expires_at"],
+                token.get("user_id"),
+                token.get("nickname"),
+                _now_iso(),
+            ),
+        )
+
+    async def delete_oauth_token(self, provider: str) -> bool:
+        return (
+            await self.backend.execute("DELETE FROM oauth_tokens WHERE provider = ?", (provider,))
+            > 0
+        )

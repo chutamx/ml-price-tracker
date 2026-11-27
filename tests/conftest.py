@@ -24,13 +24,23 @@ class FakeHttp:
         self.responses = responses
         self.calls = []
 
-    async def get(self, url, headers=None, timeout=20.0):
-        self.calls.append((url, headers or {}))
-        status, body = self.responses.get(url, self.responses.get("*", (404, "")))
+    def _respond(self, url):
+        entry = self.responses.get(url, self.responses.get("*", (404, "")))
+        if isinstance(entry, list):  # respuestas secuenciales: se consumen en orden
+            entry = entry.pop(0)
+        status, body = entry
         if isinstance(body, Exception):
             raise body
         text = body if isinstance(body, str) else __import__("json").dumps(body)
         return HttpResult(status, text, url)
+
+    async def get(self, url, headers=None, timeout=20.0):
+        self.calls.append((url, headers or {}))
+        return self._respond(url)
+
+    async def post_form(self, url, data, headers=None):
+        self.calls.append((url, {"POST": dict(data)}))
+        return self._respond(url)
 
 
 class FakeD1:

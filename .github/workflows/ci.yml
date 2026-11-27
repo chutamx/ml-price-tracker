@@ -206,15 +206,23 @@ jobs:
           URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' deploy.log | head -n1 || true)"
           echo "url=$URL" >> "$GITHUB_OUTPUT"
 
-      - name: Sync MELI_ACCESS_TOKEN secret (opcional)
+      - name: Sync Mercado Libre secrets (opcional)
         if: env.HAS_CREDENTIALS == 'true'
         env:
+          MELI_CLIENT_ID: ${{ secrets.MELI_CLIENT_ID }}
+          MELI_CLIENT_SECRET: ${{ secrets.MELI_CLIENT_SECRET }}
           MELI_ACCESS_TOKEN: ${{ secrets.MELI_ACCESS_TOKEN }}
         run: |
-          if [ -n "$MELI_ACCESS_TOKEN" ]; then
-            printf '%s' "$MELI_ACCESS_TOKEN" | npx wrangler secret put MELI_ACCESS_TOKEN
-          else
-            echo "MELI_ACCESS_TOKEN no configurado: el Worker usará scraping HTML."
+          # Solo se suben los que existen en GitHub; los demás no se tocan en el Worker.
+          for name in MELI_CLIENT_ID MELI_CLIENT_SECRET MELI_ACCESS_TOKEN; do
+            if [ -n "${!name}" ]; then
+              printf '%s' "${!name}" | npx wrangler secret put "$name"
+            else
+              echo "$name no definido en GitHub: se omite."
+            fi
+          done
+          if [ -z "$MELI_CLIENT_ID" ] || [ -z "$MELI_CLIENT_SECRET" ]; then
+            echo "::notice::Sin MELI_CLIENT_ID/MELI_CLIENT_SECRET no se puede conectar Mercado Libre por OAuth (ver README)."
           fi
 
       - name: Post-deploy health check

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from typing import Any, Protocol
+from urllib.parse import urlencode
 
 
 class HttpError(RuntimeError):
@@ -37,6 +38,16 @@ class HttpClient(Protocol):
         self, url: str, headers: dict[str, str] | None = None, timeout: float = 20.0
     ) -> HttpResult: ...
 
+    async def post_form(
+        self, url: str, data: dict[str, str], headers: dict[str, str] | None = None
+    ) -> HttpResult: ...
+
+
+FORM_HEADERS = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    "Accept": "application/json",
+}
+
 
 class HttpxClient:
     """Cliente para ejecución local (uvicorn)."""
@@ -50,6 +61,17 @@ class HttpxClient:
             resp = await client.get(url, headers=headers or {})
             return HttpResult(resp.status_code, resp.text, str(resp.url))
 
+    async def post_form(
+        self, url: str, data: dict[str, str], headers: dict[str, str] | None = None
+    ) -> HttpResult:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                url, content=urlencode(data), headers={**FORM_HEADERS, **(headers or {})}
+            )
+            return HttpResult(resp.status_code, resp.text, str(resp.url))
+
 
 class WorkersFetchClient:
     """Cliente para Cloudflare Workers (usa el fetch() del runtime)."""
@@ -60,5 +82,19 @@ class WorkersFetchClient:
         from workers import fetch  # solo existe dentro del runtime de Workers
 
         resp = await fetch(url, headers=headers or {}, redirect="follow")
+        text = await resp.text()
+        return HttpResult(int(resp.status), str(text), str(resp.url or url))
+
+    async def post_form(
+        self, url: str, data: dict[str, str], headers: dict[str, str] | None = None
+    ) -> HttpResult:
+        from workers import fetch
+
+        resp = await fetch(
+            url,
+            method="POST",
+            headers={**FORM_HEADERS, **(headers or {})},
+            body=urlencode(data),
+        )
         text = await resp.text()
         return HttpResult(int(resp.status), str(text), str(resp.url or url))

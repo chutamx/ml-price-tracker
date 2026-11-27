@@ -10,15 +10,18 @@ válido de Cloudflare Access (ver access.py); si no, se responde 401/403.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated
+from urllib.parse import urlencode
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 import tracker
 from access import AccessError, get_verifier
 from http_client import HttpClient, WorkersFetchClient
+from meli_auth import DEFAULT_API_BASE, DEFAULT_AUTH_URL, MeliAuth, MeliAuthError
 from storage import D1Backend, Storage
 
 
@@ -31,6 +34,27 @@ class Services:
     max_refresh: int | None = None
     access_team_domain: str | None = None
     access_aud: str | None = None
+    meli_client_id: str | None = None
+    meli_client_secret: str | None = None
+    meli_redirect_uri: str | None = None
+    meli_auth_url: str = DEFAULT_AUTH_URL
+    meli_api_base: str = DEFAULT_API_BASE
+    _meli: MeliAuth | None = field(default=None, repr=False)
+
+    @property
+    def meli(self) -> MeliAuth:
+        """Gestor OAuth de Mercado Libre (token estático ``token`` como respaldo)."""
+        if self._meli is None:
+            self._meli = MeliAuth(
+                self.storage,
+                self.http,
+                client_id=self.meli_client_id,
+                client_secret=self.meli_client_secret,
+                static_token=self.token,
+                auth_url=self.meli_auth_url,
+                api_base=self.meli_api_base,
+            )
+        return self._meli
 
 
 def _env_value(env: object, name: str, default: str | None = None) -> str | None:
@@ -52,6 +76,11 @@ def services_from_worker_env(env: object) -> Services:
         max_refresh=int(max_refresh) if max_refresh else None,
         access_team_domain=_env_value(env, "ACCESS_TEAM_DOMAIN") or None,
         access_aud=_env_value(env, "ACCESS_AUD") or None,
+        meli_client_id=_env_value(env, "MELI_CLIENT_ID"),
+        meli_client_secret=_env_value(env, "MELI_CLIENT_SECRET"),
+        meli_redirect_uri=_env_value(env, "MELI_REDIRECT_URI") or None,
+        meli_auth_url=_env_value(env, "MELI_AUTH_URL") or DEFAULT_AUTH_URL,
+        meli_api_base=_env_value(env, "MELI_API_BASE") or DEFAULT_API_BASE,
     )
 
 
@@ -113,7 +142,8 @@ async def api_me(request: Request, svc: ServicesDep):
 @app.post("/api/track")
 async def track_url(req: TrackRequest, svc: ServicesDep):
     try:
-        product = await tracker.fetch_ml_product(req.url.strip(), svc.http, svc.token)
+        token = await svc.meli.get_access_token()
+        product = await tracker.fetch_ml_product(req.url.strip(), svc.http, token)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
@@ -143,7 +173,8 @@ async def api_refresh_product(product_id: str, svc: ServicesDep):
     if product_id.startswith(tracker.DEMO_PREFIX):
         raise HTTPException(status_code=400, detail="Los productos demo no se actualizan.")
     try:
-        snapshot = await tracker.fetch_ml_product(product["url"], svc.http, svc.token)
+        token = await svc.meli.get_access_token()
+        snapshot = await tracker.fetch_ml_product(product["url"], svc.http, token)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     await svc.storage.save_snapshot(snapshot)
@@ -159,8 +190,9 @@ async def api_delete_product(product_id: str, svc: ServicesDep):
 
 @app.post("/api/refresh-all")
 async def api_refresh_all(svc: ServicesDep):
+    token = await svc.meli.get_access_token()
     return await tracker.refresh_all_products(
-        svc.storage, svc.http, svc.token, svc.refresh_delay, svc.max_refresh
+        svc.storage, svc.http, token, svc.refresh_delay, svc.max_refresh
     )
 
 
@@ -170,3 +202,75 @@ async def api_demo(scenario: str, svc: ServicesDep):
         raise HTTPException(status_code=400, detail="Escenario inválido")
     product_id = await tracker.seed_demo_data(svc.storage, scenario)
     return await tracker.get_product_report(svc.storage, product_id)
+
+
+# ---------------------------------------------------------------------------
+# Conexión OAuth con Mercado Libre
+# ---------------------------------------------------------------------------
+
+MELI_STATE_COOKIE = "meli_oauth_state"
+
+
+def _meli_redirect_uri(request: Request, svc: Services) -> str:
+    # Debe coincidir EXACTAMENTE con la "Redirect URI" registrada en la app de ML.
+    return svc.meli_redirect_uri or str(request.url_for("meli_callback"))
+
+
+@app.get("/api/meli/status")
+async def meli_status(request: Request, svc: ServicesDep):
+    return {**await svc.meli.status(), "redirect_uri": _meli_redirect_uri(request, svc)}
+
+
+@app.get("/api/meli/connect")
+async def meli_connect(request: Request, svc: ServicesDep):
+    if not svc.meli.configured:
+        raise HTTPException(
+            status_code=400,
+            detail="Configura MELI_CLIENT_ID y MELI_CLIENT_SECRET para conectar Mercado Libre.",
+        )
+    state = svc.meli.new_state()
+    response = RedirectResponse(
+        svc.meli.authorization_url(_meli_redirect_uri(request, svc), state), status_code=302
+    )
+    response.set_cookie(
+        MELI_STATE_COOKIE,
+        state,
+        max_age=600,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="lax",
+        path="/api/meli",
+    )
+    return response
+
+
+@app.get("/api/meli/callback", name="meli_callback")
+async def meli_callback(
+    request: Request,
+    svc: ServicesDep,
+    code: str | None = None,
+    state: str = "",
+    error: str | None = None,
+    error_description: str | None = None,
+):
+    def back_to_dashboard(result: str, message: str | None = None) -> RedirectResponse:
+        query = {"meli": result, **({"msg": message[:300]} if message else {})}
+        response = RedirectResponse(f"/?{urlencode(query)}", status_code=302)
+        response.delete_cookie(MELI_STATE_COOKIE, path="/api/meli")
+        return response
+
+    if error:
+        return back_to_dashboard("error", error_description or error)
+    try:
+        svc.meli.check_state(state, request.cookies.get(MELI_STATE_COOKIE))
+        if not code:
+            raise MeliAuthError("Mercado Libre no devolvió el código de autorización.")
+        await svc.meli.exchange_code(code, _meli_redirect_uri(request, svc))
+    except MeliAuthError as exc:
+        return back_to_dashboard("error", str(exc))
+    return back_to_dashboard("connected")
+
+
+@app.post("/api/meli/disconnect")
+async def meli_disconnect(svc: ServicesDep):
+    return {"disconnected": await svc.meli.disconnect()}

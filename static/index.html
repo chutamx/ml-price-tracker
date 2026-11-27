@@ -44,6 +44,8 @@
     .table-wrap { overflow-x: auto; }
     a { color: #93c5fd; }
     .chart-wrap { position: relative; height: 320px; }
+    code { background: var(--bg); padding: 2px 6px; border-radius: 4px; font-size: 0.85rem; word-break: break-all; }
+    .notice { padding: 10px 12px; border-radius: 8px; margin: 12px 0; }
   </style>
 </head>
 <body>
@@ -63,6 +65,16 @@
         <button class="secondary" onclick="loadDemo('real_deal')">Demo: Oferta Real</button>
       </div>
       <div id="errorBox" class="error"></div>
+    </div>
+
+    <div class="card" id="meliCard">
+      <div class="row" style="justify-content:space-between;">
+        <h2 style="margin:0;">Conexión con Mercado Libre</h2>
+        <span id="meliBadge" class="badge neutral">…</span>
+      </div>
+      <div id="meliNotice"></div>
+      <p id="meliText" class="muted" style="margin-bottom:0;">Cargando estado…</p>
+      <div class="row" id="meliActions" style="margin-top: 12px;"></div>
     </div>
 
     <div id="resultCard" class="card" style="display:none;">
@@ -270,8 +282,61 @@
       } catch (_) { /* sin Access o sin sesión: no se muestra nada */ }
     }
 
+    async function loadMeli() {
+      const badge = document.getElementById("meliBadge");
+      const text = document.getElementById("meliText");
+      const actions = document.getElementById("meliActions");
+      actions.innerHTML = "";
+      let st;
+      try { st = await api("/api/meli/status"); }
+      catch (e) { text.textContent = e.message; return; }
+      const redirect = `<br>Redirect URI para tu app de Mercado Libre: <code>${esc(st.redirect_uri)}</code>`;
+      if (st.connected) {
+        badge.className = "badge success"; badge.textContent = "CONECTADO";
+        const who = st.nickname ? `como <strong>${esc(st.nickname)}</strong>` : `(usuario ${esc(st.user_id)})`;
+        text.innerHTML = `Conectado ${who}. El token vence ${fmtDate(st.expires_at)} y se renueva automáticamente`
+          + (st.can_refresh ? "." : ' — <strong>sin refresh token</strong>: activa el scope <code>offline_access</code> y reconecta.');
+        const btn = document.createElement("button");
+        btn.className = "secondary"; btn.textContent = "Desconectar";
+        btn.onclick = async () => {
+          if (!confirm("¿Desconectar Mercado Libre? Se borrarán los tokens guardados.")) return;
+          try { await api("/api/meli/disconnect", { method: "POST" }); } catch (e) { showError(e.message); }
+          loadMeli();
+        };
+        actions.appendChild(btn);
+      } else if (st.configured) {
+        badge.className = "badge warning"; badge.textContent = "SIN CONECTAR";
+        text.innerHTML = "Sin token, Mercado Libre bloquea las consultas desde Cloudflare. Autoriza la app para usar la API oficial." + redirect;
+        const link = document.createElement("a");
+        link.href = "/api/meli/connect";
+        link.innerHTML = "<button>Conectar Mercado Libre</button>";
+        actions.appendChild(link);
+      } else {
+        badge.className = "badge " + (st.source === "static" ? "info" : "neutral");
+        badge.textContent = st.source === "static" ? "TOKEN ESTÁTICO" : "NO CONFIGURADO";
+        text.innerHTML = (st.source === "static"
+          ? "Usando <code>MELI_ACCESS_TOKEN</code> fijo: caduca a las 6 horas. "
+          : "Para rastrear productos reales hace falta la API oficial. ")
+          + "Configura <code>MELI_CLIENT_ID</code> y <code>MELI_CLIENT_SECRET</code> (ver README)." + redirect;
+      }
+    }
+
+    function showMeliResult() {
+      const params = new URLSearchParams(location.search);
+      const result = params.get("meli");
+      if (!result) return;
+      const box = document.getElementById("meliNotice");
+      box.className = "notice " + (result === "connected" ? "success" : "danger");
+      box.textContent = result === "connected"
+        ? "✅ Mercado Libre conectado correctamente."
+        : "No se pudo conectar Mercado Libre: " + (params.get("msg") || "error desconocido");
+      history.replaceState(null, "", location.pathname);
+    }
+
     document.getElementById("urlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") trackUrl(); });
     loadUser();
+    showMeliResult();
+    loadMeli();
     loadProducts();
     setInterval(poll, POLL_MS);
   </script>

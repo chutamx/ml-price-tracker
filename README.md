@@ -51,6 +51,7 @@ ml-price-tracker/
 │   ├── storage.py        # SQLiteBackend / D1Backend + operaciones de negocio
 │   ├── http_client.py    # HttpxClient / WorkersFetchClient
 │   ├── access.py         # Validación del JWT de Cloudflare Access (RS256 en Python puro)
+│   ├── meli_auth.py      # OAuth de Mercado Libre: conexión y renovación automática del token
 │   ├── server.py         # Servidor local (lifespan, APScheduler, dashboard)
 │   └── worker.py         # Entrypoint del Worker (fetch + scheduled)
 ├── static/index.html     # Dashboard (Chart.js)
@@ -88,7 +89,9 @@ curl "http://localhost:8787/cdn-cgi/local/scheduled?cron=17+*/6+*+*+*"   # dispa
 
 | Variable | Default | Descripción |
 |---|---|---|
-| `MELI_ACCESS_TOKEN` | — | Token OAuth de [Mercado Libre Developers](https://developers.mercadolibre.com.mx/). Si falla (p. ej. 403), se recurre al scraping. |
+| `MELI_CLIENT_ID` / `MELI_CLIENT_SECRET` | — | Credenciales de tu app de Mercado Libre para conectar por OAuth (ver abajo). |
+| `MELI_REDIRECT_URI` | (se calcula) | Fuerza la Redirect URI del OAuth si la calculada no coincide con la registrada. |
+| `MELI_ACCESS_TOKEN` | — | Token fijo de respaldo. Caduca a las 6 h; preferible la conexión OAuth. |
 | `ML_TRACKER_DB` | `ml_prices.db` | Ruta del archivo SQLite. |
 | `REFRESH_HOURS` | `6` | Intervalo del refresco automático. |
 | `REFRESH_DELAY_SECONDS` | `2` | Pausa entre productos durante el refresco (reduce bloqueos anti-bot). |
@@ -105,7 +108,7 @@ El job **Deploy** del workflow corre en cada push a la rama por defecto (o manua
 1. Crea la base D1 `ml-price-tracker` si no existe e inyecta su ID en `wrangler.jsonc`.
 2. Aplica las migraciones de `migrations/` en D1 (`wrangler d1 migrations apply --remote`).
 3. Despliega el Worker con `pywrangler deploy` (código, dependencias, assets y Cron Trigger).
-4. Si existe el secret `MELI_ACCESS_TOKEN` en GitHub, lo copia como secret del Worker.
+4. Copia como secrets del Worker los `MELI_*` que existan en GitHub.
 5. Verifica `/healthz` y el dashboard en la URL `*.workers.dev`.
 
 Si faltan las credenciales, el job se omite con un aviso y el CI sigue en verde.
@@ -116,7 +119,8 @@ Si faltan las credenciales, el job se omite con un aviso y el CI sigue en verde.
 |---|---|---|
 | `CLOUDFLARE_API_TOKEN` | Sí | API token con los permisos de abajo. |
 | `CLOUDFLARE_ACCOUNT_ID` | Sí | ID de tu cuenta (Dashboard → Workers & Pages → panel derecho, *Account ID*). |
-| `MELI_ACCESS_TOKEN` | No | Token OAuth de Mercado Libre. |
+| `MELI_CLIENT_ID` / `MELI_CLIENT_SECRET` | Para productos reales | Credenciales de tu app de Mercado Libre (ver *Conectar Mercado Libre*). |
+| `MELI_ACCESS_TOKEN` | No | Token fijo de respaldo (caduca a las 6 h). |
 
 ### Permisos del API token
 
@@ -145,6 +149,32 @@ En **Account Resources** elige *Include → tu cuenta*. No hace falta ningún pe
   devuelve páginas sin precio, así que **el scraping no funciona en el Worker**. Para rastrear
   productos reales desde Cloudflare hace falta la API oficial (`MELI_ACCESS_TOKEN`). Ojo: ese token
   caduca a las 6 horas; para uso continuo se necesita renovarlo con el *refresh token*.
+
+## Conectar Mercado Libre (OAuth con renovación automática)
+
+Desde Cloudflare, Mercado Libre bloquea la lectura de páginas, así que el Worker necesita la API
+oficial. El access token dura 6 h y el refresh token 6 meses (de un solo uso), por eso la app guarda
+ambos en D1 y los renueva sola: al usarlos y en cada ejecución del cron.
+
+**1. Crear la app (gratis)** en [developers.mercadolibre.com.mx](https://developers.mercadolibre.com.mx/)
+→ *Mis aplicaciones* → *Crear aplicación*, con tu cuenta normal de Mercado Libre:
+
+| Campo | Valor |
+|---|---|
+| Redirect URI | `https://ml-price-tracker.<tu-subdominio>.workers.dev/api/meli/callback` (el dashboard muestra la exacta) |
+| Scopes / permisos | **Lectura** y **offline_access** (sin este no hay refresh token) |
+| PKCE | Desactivado |
+| Tópicos / notificaciones | Ninguno |
+
+**2. Guardar las credenciales** como secrets de GitHub: `MELI_CLIENT_ID` (*App ID*) y
+`MELI_CLIENT_SECRET` (*Secret Key*). Relanza el workflow: el deploy los copia al Worker.
+
+**3. Conectar**: en el dashboard, tarjeta *Conexión con Mercado Libre* → **Conectar Mercado Libre** →
+autoriza en Mercado Libre → vuelves al dashboard con el estado *CONECTADO*.
+
+Los tokens se guardan en la tabla `oauth_tokens` de D1 (cifrada en reposo por Cloudflare). Con
+**Desconectar** se borran. Si el refresh token se invalida (cambio de contraseña, revocación),
+basta con volver a conectar.
 
 ## Login con Cloudflare Access
 
@@ -194,6 +224,10 @@ Con Access activo, el CI detecta la redirección al login y marca el deploy como
 | `POST` | `/api/demo/{fake_bf\|real_deal}` | Genera 60 días de datos sintéticos. |
 | `GET` | `/healthz` | Health check. |
 | `GET` | `/api/me` | Usuario de la sesión de Access (`null` si Access no está activo). |
+| `GET` | `/api/meli/status` | Estado de la conexión con Mercado Libre y Redirect URI a registrar. |
+| `GET` | `/api/meli/connect` | Inicia el OAuth (redirige a Mercado Libre). |
+| `GET` | `/api/meli/callback` | Recibe el código de Mercado Libre y guarda los tokens. |
+| `POST` | `/api/meli/disconnect` | Borra los tokens guardados. |
 
 > Con `ACCESS_TEAM_DOMAIN` y `ACCESS_AUD` configurados, todas las rutas exigen un JWT válido de
 > Cloudflare Access (401 sin token, 403 si es inválido).

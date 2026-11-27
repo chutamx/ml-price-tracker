@@ -11,6 +11,8 @@ json_get() { python3 -c "import sys, json; d = json.load(sys.stdin); print($1)";
 contains() { local body; body="$(curl -sf "$1")"; [[ "$body" == *"$2"* ]]; }
 contains "$BASE/healthz" '"ok"'
 contains "$BASE/" "ML Price Tracker"
+contains "$BASE/api/meli/status" '"configured"'
+contains "$BASE/api/me" '"access_enabled"'
 
 verdict() { curl -sf -X POST "$BASE/api/demo/$1" | json_get "d['analysis']['verdict']"; }
 [ "$(verdict fake_bf)" = "MARKETING / OFERTA INFLADA" ]
