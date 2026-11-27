@@ -50,6 +50,7 @@ ml-price-tracker/
 │   ├── tracker.py        # Extractor, motor de veredicto, refresco y demos
 │   ├── storage.py        # SQLiteBackend / D1Backend + operaciones de negocio
 │   ├── http_client.py    # HttpxClient / WorkersFetchClient
+│   ├── access.py         # Validación del JWT de Cloudflare Access (RS256 en Python puro)
 │   ├── server.py         # Servidor local (lifespan, APScheduler, dashboard)
 │   └── worker.py         # Entrypoint del Worker (fetch + scheduled)
 ├── static/index.html     # Dashboard (Chart.js)
@@ -140,8 +141,45 @@ En **Account Resources** elige *Include → tu cuenta*. No hace falta ningún pe
   (5 USD/mes) sube el límite a 30 s.
 - **Subrequests**: 50 por invocación en Free. Por eso el cron procesa como máximo
   `MAX_REFRESH_PER_RUN` (40) productos por corrida, empezando por los menos recientes.
-- **Anti-bot**: las IPs de Cloudflare pueden ser bloqueadas por Mercado Libre con más facilidad que
-  una IP residencial. Con `MELI_ACCESS_TOKEN` se usa la API oficial (JSON pequeño, sin scraping).
+- **Anti-bot**: verificado en producción (nov 2026): desde las IPs de Cloudflare, Mercado Libre
+  devuelve páginas sin precio, así que **el scraping no funciona en el Worker**. Para rastrear
+  productos reales desde Cloudflare hace falta la API oficial (`MELI_ACCESS_TOKEN`). Ojo: ese token
+  caduca a las 6 horas; para uso continuo se necesita renovarlo con el *refresh token*.
+
+## Login con Cloudflare Access
+
+La app no tiene usuarios propios: el login lo hace [Cloudflare Access](https://developers.cloudflare.com/workers/configuration/cloudflare-access/)
+en el edge, antes de llegar al Worker (gratis hasta 50 usuarios). El cron no se ve afectado.
+
+**1. Activar Access (dashboard, una sola vez)**
+
+1. **Workers & Pages → ml-price-tracker → Access → Protect this Worker behind Access**.
+2. Elige **All traffic** (producción y previews).
+3. Política: **Cloudflare account** (solo miembros de tu cuenta) o, en Zero Trust, una regla
+   *Emails* con tu correo (login con código de un solo uso enviado por email).
+   No uses *Email domain* con `gmail.com`: dejaría entrar a cualquier cuenta de Gmail.
+4. **Apply Access**.
+
+**2. Validación del JWT en el Worker (recomendado)**
+
+Además del login en el edge, el Worker verifica la firma del JWT de Access (`Cf-Access-Jwt-Assertion`)
+en cada petición a la API. Se activa al definir dos **Variables** de GitHub
+(Settings → Secrets and variables → Actions → *Variables*):
+
+| Variable | Dónde se obtiene |
+|---|---|
+| `ACCESS_TEAM_DOMAIN` | Zero Trust → Settings → *Team domain* (p. ej. `miequipo.cloudflareaccess.com`). |
+| `ACCESS_AUD` | Zero Trust → Access → Applications → la app del Worker → *Application Audience (AUD) Tag*. |
+
+Sin ellas, la protección es solo la del edge. Si defines una sin la otra, la API responde 503
+(falla cerrada).
+
+**3. Health check del CI (opcional)**
+
+Con Access activo, el CI detecta la redirección al login y marca el deploy como
+"protegido por Cloudflare Access". Para que además pruebe la API, crea un *service token*
+(Zero Trust → Access → Service Auth), agrégalo a la app con una política **Service Auth** y guarda
+`CF_ACCESS_CLIENT_ID` y `CF_ACCESS_CLIENT_SECRET` como secrets de GitHub.
 
 ## API
 
@@ -155,9 +193,10 @@ En **Account Resources** elige *Include → tu cuenta*. No hace falta ningún pe
 | `POST` | `/api/refresh-all` | Refresca todos los productos (lo mismo que hace el scheduler). |
 | `POST` | `/api/demo/{fake_bf\|real_deal}` | Genera 60 días de datos sintéticos. |
 | `GET` | `/healthz` | Health check. |
+| `GET` | `/api/me` | Usuario de la sesión de Access (`null` si Access no está activo). |
 
-> La API no tiene autenticación. Si publicas el Worker, considera protegerlo con
-> [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/).
+> Con `ACCESS_TEAM_DOMAIN` y `ACCESS_AUD` configurados, todas las rutas exigen un JWT válido de
+> Cloudflare Access (401 sin token, 403 si es inválido).
 
 ## Desarrollo y CI
 

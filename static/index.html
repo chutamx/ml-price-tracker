@@ -48,7 +48,10 @@
 </head>
 <body>
   <div class="container">
-    <h1>ML Price Tracker — ¿Oferta Real o Marketing?</h1>
+    <div class="row" style="justify-content:space-between; margin-bottom: 12px;">
+      <h1 style="margin:0;">ML Price Tracker — ¿Oferta Real o Marketing?</h1>
+      <span id="userBox" class="muted"></span>
+    </div>
 
     <div class="card">
       <div class="row">
@@ -105,6 +108,7 @@
     async function api(path, opts = {}) {
       const res = await fetch(path, opts);
       const data = await res.json().catch(() => ({}));
+      if (res.status === 401) throw new Error("Tu sesión expiró. Recarga la página para iniciar sesión de nuevo.");
       if (!res.ok) throw new Error(data.detail || `Error ${res.status}`);
       return data;
     }
@@ -256,7 +260,18 @@
       }
     }
 
+    async function loadUser() {
+      try {
+        const me = await api("/api/me");
+        if (me.user) {
+          document.getElementById("userBox").innerHTML =
+            `👤 ${esc(me.user)} · <a href="/cdn-cgi/access/logout">Cerrar sesión</a>`;
+        }
+      } catch (_) { /* sin Access o sin sesión: no se muestra nada */ }
+    }
+
     document.getElementById("urlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") trackUrl(); });
+    loadUser();
     loadProducts();
     setInterval(poll, POLL_MS);
   </script>

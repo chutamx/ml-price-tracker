@@ -3,6 +3,9 @@
 Las dependencias (almacenamiento, cliente HTTP, token) se resuelven por request:
 - En Workers, el runtime inyecta los bindings en ``request.scope["env"]`` → D1 + fetch nativo.
 - En local, ``server.py`` deja un ``Services`` en ``app.state.services`` → SQLite + httpx.
+
+Si el Worker tiene ``ACCESS_TEAM_DOMAIN`` y ``ACCESS_AUD``, toda petición debe traer un JWT
+válido de Cloudflare Access (ver access.py); si no, se responde 401/403.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
 
 import tracker
+from access import AccessError, get_verifier
 from http_client import HttpClient, WorkersFetchClient
 from storage import D1Backend, Storage
 
@@ -25,6 +29,8 @@ class Services:
     token: str | None = None
     refresh_delay: float = 2.0
     max_refresh: int | None = None
+    access_team_domain: str | None = None
+    access_aud: str | None = None
 
 
 def _env_value(env: object, name: str, default: str | None = None) -> str | None:
@@ -44,6 +50,8 @@ def services_from_worker_env(env: object) -> Services:
         token=_env_value(env, "MELI_ACCESS_TOKEN"),
         refresh_delay=float(_env_value(env, "REFRESH_DELAY_SECONDS", "2") or 2),
         max_refresh=int(max_refresh) if max_refresh else None,
+        access_team_domain=_env_value(env, "ACCESS_TEAM_DOMAIN") or None,
+        access_aud=_env_value(env, "ACCESS_AUD") or None,
     )
 
 
@@ -59,7 +67,30 @@ def get_services(request: Request) -> Services:
 
 ServicesDep = Annotated[Services, Depends(get_services)]
 
-app = FastAPI(title="ML Price Tracker", version="2.0.0")
+
+async def require_access(request: Request, svc: ServicesDep) -> None:
+    """Exige un JWT válido de Cloudflare Access cuando el Worker lo tiene configurado."""
+    request.state.user = None
+    if not svc.access_team_domain and not svc.access_aud:
+        return  # Access no configurado (local, o protección solo en el edge)
+    if not (svc.access_team_domain and svc.access_aud):
+        raise HTTPException(
+            status_code=503,
+            detail="Configuración de Access incompleta: define ACCESS_TEAM_DOMAIN y ACCESS_AUD.",
+        )
+    token = request.headers.get("cf-access-jwt-assertion")
+    if not token:
+        raise HTTPException(status_code=401, detail="Inicia sesión con Cloudflare Access.")
+    verifier = get_verifier(svc.access_team_domain, svc.access_aud, svc.http)
+    try:
+        claims = await verifier.verify(token)
+    except AccessError as exc:
+        raise HTTPException(status_code=403, detail=f"Acceso denegado: {exc}") from exc
+    # Usuarios: email. Service tokens (p. ej. el health check del CI): common_name.
+    request.state.user = claims.get("email") or claims.get("common_name")
+
+
+app = FastAPI(title="ML Price Tracker", version="2.1.0", dependencies=[Depends(require_access)])
 
 
 class TrackRequest(BaseModel):
@@ -69,6 +100,14 @@ class TrackRequest(BaseModel):
 @app.get("/healthz")
 async def healthz():
     return {"status": "ok"}
+
+
+@app.get("/api/me")
+async def api_me(request: Request, svc: ServicesDep):
+    return {
+        "user": request.state.user,
+        "access_enabled": bool(svc.access_team_domain and svc.access_aud),
+    }
 
 
 @app.post("/api/track")

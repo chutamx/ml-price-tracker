@@ -188,9 +188,21 @@ jobs:
       - name: Deploy Worker
         id: deploy
         if: env.HAS_CREDENTIALS == 'true'
+        env:
+          # Variables (no secretas) de Cloudflare Access: Settings → Secrets and variables →
+          # Actions → pestaña Variables. Si están, el Worker exige un JWT válido de Access.
+          ACCESS_TEAM_DOMAIN: ${{ vars.ACCESS_TEAM_DOMAIN }}
+          ACCESS_AUD: ${{ vars.ACCESS_AUD }}
         run: |
           set -o pipefail
-          uv run pywrangler deploy 2>&1 | tee deploy.log
+          ARGS=()
+          if [ -n "$ACCESS_TEAM_DOMAIN" ] && [ -n "$ACCESS_AUD" ]; then
+            ARGS+=(--var "ACCESS_TEAM_DOMAIN:$ACCESS_TEAM_DOMAIN" --var "ACCESS_AUD:$ACCESS_AUD")
+            echo "Validación de JWT de Cloudflare Access: activada"
+          else
+            echo "::notice::ACCESS_TEAM_DOMAIN/ACCESS_AUD no definidos: el Worker no valida el JWT de Access (solo protege el edge, si está activado)."
+          fi
+          uv run pywrangler deploy "${ARGS[@]}" 2>&1 | tee deploy.log
           URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' deploy.log | head -n1 || true)"
           echo "url=$URL" >> "$GITHUB_OUTPUT"
 
@@ -209,12 +221,33 @@ jobs:
         if: env.HAS_CREDENTIALS == 'true' && steps.deploy.outputs.url != ''
         env:
           URL: ${{ steps.deploy.outputs.url }}
+          # Service token de Access (opcional): permite al CI pasar el login y probar la API.
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
+          AUTH=()
+          if [ -n "$CF_ACCESS_CLIENT_ID" ] && [ -n "$CF_ACCESS_CLIENT_SECRET" ]; then
+            AUTH=(-H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET")
+          fi
           for i in $(seq 1 10); do
-            curl -sf "$URL/healthz" && break
+            CODE="$(curl -s -o body.txt -D headers.txt -w '%{http_code}' "${AUTH[@]}" "$URL/healthz" || true)"
+            [ "$CODE" != "000" ] && [ "$CODE" -lt 500 ] && break
             sleep 5
           done
-          curl -sf "$URL/healthz"
-          PAGE="$(curl -sf "$URL/")"
-          [[ "$PAGE" == *"ML Price Tracker"* ]]
-          echo "### 🚀 Desplegado en $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "GET /healthz → HTTP $CODE"
+          if [ "$CODE" = "200" ] && grep -q '"ok"' body.txt; then
+            PAGE="$(curl -sf "${AUTH[@]}" "$URL/")"
+            [[ "$PAGE" == *"ML Price Tracker"* ]]
+            if [ ${#AUTH[@]} -gt 0 ]; then
+              echo "### 🚀 Desplegado en $URL (verificado con service token de Access)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::El Worker responde sin login: Cloudflare Access no está activado."
+              echo "### 🚀 Desplegado en $URL (⚠️ público, sin Cloudflare Access)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          elif grep -qi 'cloudflareaccess.com' headers.txt; then
+            # Access redirige al login: el Worker está arriba y protegido.
+            echo "### 🔒 Desplegado en $URL (protegido por Cloudflare Access)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            cat headers.txt body.txt
+            exit 1
+          fi
