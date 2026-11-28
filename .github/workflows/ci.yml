@@ -165,6 +165,24 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
 
+      - name: Check custom domain zone access
+        id: domain
+        if: env.HAS_CREDENTIALS == 'true'
+        run: |
+          set -euo pipefail
+          # El dominio sale de wrangler.jsonc (única fuente de verdad).
+          DOMAIN="$(python3 -c "import json,re; c=json.loads(re.sub(r'^\s*//.*$', '', open('wrangler.jsonc').read(), flags=re.M)); print(c['routes'][0]['pattern'])")"
+          ZONE="$(echo "$DOMAIN" | awk -F. '{print $(NF-1)"."$NF}')"
+          RESP="$(curl -s "https://api.cloudflare.com/client/v4/zones?name=$ZONE&account.id=$CLOUDFLARE_ACCOUNT_ID" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")"
+          COUNT="$(echo "$RESP" | jq '.result | length')"
+          if [ "$COUNT" != "1" ]; then
+            echo "::error title=Sin acceso a la zona $ZONE::El token no puede leer la zona $ZONE. Agrega al token: Zone → Zone → Read y Zone → Workers Routes → Edit, con Zone Resources incluyendo $ZONE."
+            echo "$RESP" | jq -c '{success, errors}'
+            exit 1
+          fi
+          echo "Zona $ZONE accesible; dominio de la app: $DOMAIN"
+          echo "url=https://$DOMAIN" >> "$GITHUB_OUTPUT"
+
       - name: Ensure D1 database exists
         if: env.HAS_CREDENTIALS == 'true'
         run: |
@@ -203,8 +221,7 @@ jobs:
             echo "::notice::ACCESS_TEAM_DOMAIN/ACCESS_AUD no definidos: el Worker no valida el JWT de Access (solo protege el edge, si está activado)."
           fi
           uv run pywrangler deploy "${ARGS[@]}" 2>&1 | tee deploy.log
-          URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.workers\.dev' deploy.log | head -n1 || true)"
-          echo "url=$URL" >> "$GITHUB_OUTPUT"
+          echo "url=${{ steps.domain.outputs.url }}" >> "$GITHUB_OUTPUT"
 
       - name: Sync Mercado Libre secrets (opcional)
         if: env.HAS_CREDENTIALS == 'true'
@@ -237,10 +254,12 @@ jobs:
           if [ -n "$CF_ACCESS_CLIENT_ID" ] && [ -n "$CF_ACCESS_CLIENT_SECRET" ]; then
             AUTH=(-H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET")
           fi
-          for i in $(seq 1 10); do
+          # En el primer deploy Cloudflare emite el certificado del dominio: puede tardar unos minutos.
+          for i in $(seq 1 30); do
             CODE="$(curl -s -o body.txt -D headers.txt -w '%{http_code}' "${AUTH[@]}" "$URL/healthz" || true)"
             [ "$CODE" != "000" ] && [ "$CODE" -lt 500 ] && break
-            sleep 5
+            echo "Intento $i: HTTP $CODE (esperando DNS/certificado)…"
+            sleep 10
           done
           echo "GET /healthz → HTTP $CODE"
           if [ "$CODE" = "200" ] && grep -q '"ok"' body.txt; then

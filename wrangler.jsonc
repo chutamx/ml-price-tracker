@@ -5,6 +5,15 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["python_workers"],
 
+  // Dominio propio: Cloudflare crea el registro DNS y el certificado TLS automáticamente
+  // (la zona chuta.mx debe estar en la misma cuenta). No debe existir ya un registro DNS
+  // para ese hostname. workers.dev y las preview URLs se desactivan: una sola URL pública.
+  "routes": [
+    { "pattern": "ml-price-tracker.chuta.mx", "custom_domain": true }
+  ],
+  "workers_dev": false,
+  "preview_urls": false,
+
   // El dashboard (static/index.html) lo sirve Workers Static Assets; lo que no es
   // un archivo estático (/api/*, /healthz) llega al Worker de Python.
   "assets": {

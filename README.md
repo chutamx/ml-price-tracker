@@ -109,7 +109,7 @@ El job **Deploy** del workflow corre en cada push a la rama por defecto (o manua
 2. Aplica las migraciones de `migrations/` en D1 (`wrangler d1 migrations apply --remote`).
 3. Despliega el Worker con `pywrangler deploy` (código, dependencias, assets y Cron Trigger).
 4. Copia como secrets del Worker los `MELI_*` que existan en GitHub.
-5. Verifica `/healthz` y el dashboard en la URL `*.workers.dev`.
+5. Verifica `/healthz` y el dashboard en **https://ml-price-tracker.chuta.mx**.
 
 Si faltan las credenciales, el job se omite con un aviso y el CI sigue en verde.
 
@@ -130,12 +130,22 @@ Créalo en **My Profile → API Tokens → Create Token → Create Custom Token*
 |---|---|---|---|
 | Account | **Workers Scripts** | **Edit** | Subir el Worker, sus secrets y el Cron Trigger. |
 | Account | **D1** | **Edit** | Crear la base, listar y aplicar migraciones. |
-| Account | Account Settings | Read | Que wrangler lea la cuenta y el subdominio `workers.dev`. |
+| Account | Account Settings | Read | Que wrangler lea la cuenta. |
 | User | User Details | Read | `wrangler whoami` (evita avisos de autenticación). |
 
-En **Account Resources** elige *Include → tu cuenta*. No hace falta ningún permiso de *Zone*
-(se publica en `workers.dev`). Si tu cuenta nunca ha usado Workers, entra una vez a
-**Workers & Pages** en el dashboard para que se cree tu subdominio `workers.dev`.
+| Zone | Zone | Read | Encontrar la zona `chuta.mx`. |
+| Zone | **Workers Routes** | **Edit** | Crear el Custom Domain `ml-price-tracker.chuta.mx`. |
+
+En **Account Resources** elige *Include → tu cuenta* y en **Zone Resources**
+*Include → Specific zone → chuta.mx*.
+
+### Dominio propio
+
+La app se publica en **https://ml-price-tracker.chuta.mx** como
+[Custom Domain](https://developers.cloudflare.com/workers/configuration/routing/custom-domains/)
+(`routes` en `wrangler.jsonc`): Cloudflare crea el registro DNS y el certificado TLS en el primer
+deploy. No debe existir antes un registro DNS para ese hostname. La URL `*.workers.dev` y las
+preview URLs están desactivadas (`workers_dev: false`, `preview_urls: false`).
 
 ### Límites a tener en cuenta en Cloudflare
 
@@ -161,7 +171,7 @@ ambos en D1 y los renueva sola: al usarlos y en cada ejecución del cron.
 
 | Campo | Valor |
 |---|---|
-| Redirect URI | `https://ml-price-tracker.<tu-subdominio>.workers.dev/api/meli/callback` (el dashboard muestra la exacta) |
+| Redirect URI | `https://ml-price-tracker.chuta.mx/api/meli/callback` |
 | Scopes / permisos | **Lectura** y **offline_access** (sin este no hay refresh token) |
 | PKCE | Desactivado |
 | Tópicos / notificaciones | Ninguno |
