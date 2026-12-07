@@ -312,7 +312,21 @@ async def _catalog_offer(
     price, _, currency = _price_fields(price_range)
     if price is not None:
         return (price, None, currency), None
-    return None, error or f"products/{product_id}/items: sin publicaciones con precio"
+
+    # Último recurso: búsqueda del sitio filtrada por producto de catálogo.
+    search, search_error = await _api_get(
+        http, f"sites/{product_id[:3]}/search?product_id={product_id}", token
+    )
+    results = [
+        r for r in (search or {}).get("results") or [] if _to_float(r.get("price")) is not None
+    ]
+    if results:
+        chosen = next((r for r in results if r.get("id") == listing_id), None)
+        chosen = chosen or min(results, key=lambda r: _to_float(r.get("price")) or 0.0)
+        price, original, currency = _price_fields(chosen)
+        return (price, original, currency), None  # type: ignore[return-value]
+    errors = [e for e in (error, search_error) if e]
+    return None, "; ".join(errors) or f"products/{product_id}: sin publicaciones con precio"
 
 
 async def _fetch_via_api(

@@ -352,3 +352,25 @@ async def test_catalog_without_any_price_reports_items_error():
     with pytest.raises(RuntimeError) as exc:
         await fetch_ml_product(SHORT, http, token="t")
     assert "products/MLM39394582/items → HTTP 403" in str(exc.value)
+
+
+async def test_catalog_search_fallback():
+    http = FakeHttp(
+        {
+            SHORT: (301, "", LONG),
+            ITEM_API: ITEM_FORBIDDEN,
+            PRODUCT_API: NO_BUY_BOX,
+            PRODUCT_ITEMS_API: (403, {"message": "At least one policy returned UNAUTHORIZED."}),
+            "https://api.mercadolibre.com/sites/MLM/search?product_id=MLM39394582": (
+                200,
+                {
+                    "results": [
+                        {"id": "MLM9", "price": 1100},
+                        {"id": "MLM4262513208", "price": 1299, "original_price": 1999},
+                    ]
+                },
+            ),
+        }
+    )
+    product = await fetch_ml_product(SHORT, http, token="t")
+    assert (product["price"], product["original_price"]) == (1299.0, 1999.0)
