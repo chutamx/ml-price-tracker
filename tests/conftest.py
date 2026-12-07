@@ -28,13 +28,13 @@ class FakeHttp:
         entry = self.responses.get(url, self.responses.get("*", (404, "")))
         if isinstance(entry, list):  # respuestas secuenciales: se consumen en orden
             entry = entry.pop(0)
-        status, body = entry
+        status, body, *rest = entry  # (status, body[, location])
         if isinstance(body, Exception):
             raise body
         text = body if isinstance(body, str) else __import__("json").dumps(body)
-        return HttpResult(status, text, url)
+        return HttpResult(status, text, url, rest[0] if rest else None)
 
-    async def get(self, url, headers=None, timeout=20.0):
+    async def get(self, url, headers=None, timeout=20.0, follow_redirects=True):
         self.calls.append((url, headers or {}))
         return self._respond(url)
 

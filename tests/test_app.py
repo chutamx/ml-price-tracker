@@ -71,7 +71,7 @@ def test_track_upstream_error(client):
     client.http.responses = {"*": (200, "<html>captcha</html>")}
     res = client.post("/api/track", json={"url": URL})
     assert res.status_code == 502
-    assert "anti-bot" in res.json()["detail"]
+    assert "bloquea la lectura" in res.json()["detail"]
 
 
 def test_refresh_errors(client):

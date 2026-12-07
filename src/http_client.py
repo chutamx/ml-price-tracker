@@ -24,6 +24,7 @@ class HttpResult:
     status: int
     text: str
     url: str
+    location: str | None = None  # cabecera Location (solo con follow_redirects=False)
 
     def json(self) -> Any:
         return json.loads(self.text)
@@ -35,7 +36,11 @@ class HttpResult:
 
 class HttpClient(Protocol):
     async def get(
-        self, url: str, headers: dict[str, str] | None = None, timeout: float = 20.0
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 20.0,
+        follow_redirects: bool = True,
     ) -> HttpResult: ...
 
     async def post_form(
@@ -53,13 +58,19 @@ class HttpxClient:
     """Cliente para ejecución local (uvicorn)."""
 
     async def get(
-        self, url: str, headers: dict[str, str] | None = None, timeout: float = 20.0
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 20.0,
+        follow_redirects: bool = True,
     ) -> HttpResult:
         import httpx
 
-        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+        async with httpx.AsyncClient(follow_redirects=follow_redirects, timeout=timeout) as client:
             resp = await client.get(url, headers=headers or {})
-            return HttpResult(resp.status_code, resp.text, str(resp.url))
+            return HttpResult(
+                resp.status_code, resp.text, str(resp.url), resp.headers.get("location")
+            )
 
     async def post_form(
         self, url: str, data: dict[str, str], headers: dict[str, str] | None = None
@@ -77,13 +88,22 @@ class WorkersFetchClient:
     """Cliente para Cloudflare Workers (usa el fetch() del runtime)."""
 
     async def get(
-        self, url: str, headers: dict[str, str] | None = None, timeout: float = 20.0
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 20.0,
+        follow_redirects: bool = True,
     ) -> HttpResult:
         from workers import fetch  # solo existe dentro del runtime de Workers
 
-        resp = await fetch(url, headers=headers or {}, redirect="follow")
+        resp = await fetch(
+            url, headers=headers or {}, redirect="follow" if follow_redirects else "manual"
+        )
         text = await resp.text()
-        return HttpResult(int(resp.status), str(text), str(resp.url or url))
+        location = resp.headers.get("location")
+        return HttpResult(
+            int(resp.status), str(text), str(resp.url or url), str(location) if location else None
+        )
 
     async def post_form(
         self, url: str, data: dict[str, str], headers: dict[str, str] | None = None

@@ -4,7 +4,7 @@ import pytest
 from conftest import FakeHttp
 
 from http_client import HttpError
-from tracker import _parse_price_text, extract_ml_id, fetch_ml_product
+from tracker import _parse_price_text, extract_ml_id, fetch_ml_product, is_short_link
 
 FIXTURES = Path(__file__).parent / "fixtures"
 URL = "https://articulo.mercadolibre.com.mx/MLM-1234567890-audifonos-_JM"
@@ -36,9 +36,14 @@ def test_parse_price_text(text, expected):
             "https://www.mercadolibre.com.mx/apple-iphone-15-pro-max-256-gb/p/MLM27172670",
             "MLM27172670",
         ),
+        # Con la publicación concreta (wid) se prefiere esa sobre el catálogo.
         (
             "https://www.mercadolibre.com.ar/samsung-galaxy/p/MLA23456789#wid=MLA111111111",
-            "MLA23456789",
+            "MLA111111111",
+        ),
+        (
+            "https://www.mercadolibre.com.mx/p/MLM39394582?pdp_filters=item_id%3AMLM4262513208",
+            "MLM4262513208",
         ),
         ("https://produto.mercadolivre.com.br/MLB-3456789012-tenis", "MLB3456789012"),
         ("mlm-9876543210", "MLM9876543210"),
@@ -133,3 +138,127 @@ async def test_api_failure_falls_back_to_scraping(product_html, api_response):
     product = await fetch_ml_product(URL, http, token="expired")
     assert product["price"] == 5399.0
     assert [c[0] for c in http.calls] == [API_ITEM, URL]
+
+
+# -- Links cortos (botón "Compartir") e IDs escritos directamente ---------------------
+
+SHORT = "https://meli.la/23sy31Z"
+# Redirección real observada para el link que reportó el usuario.
+LONG = (
+    "https://www.mercadolibre.com.mx/p/MLM39394582?matt_tool=17030900"
+    "&pdp_filters=item_id%3AMLM4262513208&ua=x#origin=share&sid=share&wid=MLM4262513208"
+)
+ITEM_API = "https://api.mercadolibre.com/items/MLM4262513208"
+PRODUCT_API = "https://api.mercadolibre.com/products/MLM39394582"
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://meli.la/23sy31Z", True),
+        ("https://mercadolibre.com/sec/1AbCdE", True),
+        ("https://www.mercadolibre.com.mx/p/MLM39394582", False),
+        ("MLM4262513208", False),
+    ],
+)
+def test_is_short_link(url, expected):
+    assert is_short_link(url) is expected
+
+
+async def test_short_link_resolves_and_uses_listing_via_api():
+    http = FakeHttp(
+        {
+            SHORT: (301, "", LONG),
+            ITEM_API: (
+                200,
+                {"title": "Audífonos", "price": 1299, "original_price": 1999, "currency_id": "MXN"},
+            ),
+        }
+    )
+    product = await fetch_ml_product(SHORT, http, token="APP_USR-x")
+    assert product["id"] == "MLM4262513208"
+    assert product["price"] == 1299.0 and product["original_price"] == 1999.0
+    assert [c[0] for c in http.calls] == [SHORT, ITEM_API]  # no se sigue a la página anti-bot
+
+
+async def test_listing_api_error_falls_back_to_catalog_keeping_listing_id():
+    http = FakeHttp(
+        {
+            SHORT: (301, "", LONG),
+            ITEM_API: (403, {"message": "At least one policy returned UNAUTHORIZED."}),
+            PRODUCT_API: (200, {"name": "Audífonos (catálogo)", "buy_box_winner": {"price": 1249}}),
+        }
+    )
+    product = await fetch_ml_product(SHORT, http, token="APP_USR-x")
+    assert product["id"] == "MLM4262513208"  # el historial se guarda siempre con el mismo ID
+    assert product["title"] == "Audífonos (catálogo)"
+
+
+async def test_api_errors_are_reported_when_scraping_is_blocked():
+    http = FakeHttp(
+        {
+            SHORT: (301, "", LONG),
+            ITEM_API: (403, {"message": "At least one policy returned UNAUTHORIZED."}),
+            PRODUCT_API: (404, {"message": "Product not found"}),
+            "*": (200, "<html>account verification</html>"),
+        }
+    )
+    with pytest.raises(RuntimeError) as exc:
+        await fetch_ml_product(SHORT, http, token="APP_USR-x")
+    message = str(exc.value)
+    assert "items/MLM4262513208 → HTTP 403 (At least one policy returned UNAUTHORIZED.)" in message
+    assert "products/MLM39394582 → HTTP 404" in message
+
+
+async def test_short_link_that_does_not_resolve():
+    http = FakeHttp({SHORT: (200, "<html>sin redirección</html>")})
+    with pytest.raises(ValueError, match="link corto"):
+        await fetch_ml_product(SHORT, http, token="APP_USR-x")
+
+
+async def test_short_link_with_relative_redirect_chain():
+    http = FakeHttp(
+        {
+            SHORT: (302, "", "/r/abc"),
+            "https://meli.la/r/abc": (301, "", LONG),
+            ITEM_API: (200, {"title": "X", "price": 10}),
+        }
+    )
+    assert (await fetch_ml_product(SHORT, http, token="t"))["id"] == "MLM4262513208"
+
+
+@pytest.mark.parametrize("raw", ["MLM4262513208", " mlm-4262513208 ", "MLM4262513208\n"])
+async def test_bare_listing_id(raw):
+    http = FakeHttp(
+        {
+            ITEM_API: (
+                200,
+                {
+                    "title": "Por ID",
+                    "price": 500,
+                    "permalink": "https://articulo.mercadolibre.com.mx/MLM-4262513208-x",
+                },
+            )
+        }
+    )
+    product = await fetch_ml_product(raw, http, token="t")
+    assert product["id"] == "MLM4262513208"
+    assert product["url"].startswith("https://articulo.mercadolibre.com.mx/MLM-4262513208")
+
+
+async def test_bare_catalog_id_tries_items_then_products():
+    http = FakeHttp(
+        {
+            "https://api.mercadolibre.com/items/MLM39394582": (404, {"message": "not found"}),
+            PRODUCT_API: (200, {"name": "Catálogo", "buy_box_winner": {"price": 1249}}),
+        }
+    )
+    product = await fetch_ml_product("MLM39394582", http, token="t")
+    assert product["id"] == "MLM39394582" and product["title"] == "Catálogo"
+
+
+async def test_bare_id_without_token_scrapes_built_url(product_html):
+    http = FakeHttp({"*": (200, product_html)})
+    product = await fetch_ml_product("MLA123456789", http)
+    assert http.calls[0][0] == "https://articulo.mercadolibre.com.ar/MLA-123456789"
+    assert product["id"] == "MLA123456789"

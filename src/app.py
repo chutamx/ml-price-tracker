@@ -123,7 +123,7 @@ app = FastAPI(title="ML Price Tracker", version="2.1.0", dependencies=[Depends(r
 
 
 class TrackRequest(BaseModel):
-    url: str = Field(..., min_length=10, max_length=2048)
+    url: str = Field(..., min_length=6, max_length=2048)  # URL, link corto o ID (MLM123…)
 
 
 @app.get("/healthz")

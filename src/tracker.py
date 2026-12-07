@@ -18,6 +18,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from statistics import median
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -48,6 +49,15 @@ SITE_IDS = (
 _SITE_RE = "|".join(SITE_IDS)
 _CATALOG_ID_RE = re.compile(rf"/P/({_SITE_RE})(\d{{5,}})")
 _ITEM_ID_RE = re.compile(rf"(?<![A-Z0-9])({_SITE_RE})-?(\d{{6,}})")
+# ID escrito directamente en el formulario: "MLM4262513208" o "MLM-4262513208".
+_BARE_ID_RE = re.compile(rf"^\s*({_SITE_RE})-?(\d{{6,}})\s*$", re.IGNORECASE)
+SITE_DOMAINS = {
+    "MLM": "mercadolibre.com.mx", "MLA": "mercadolibre.com.ar", "MLB": "mercadolivre.com.br",
+    "MLC": "mercadolibre.cl", "MCO": "mercadolibre.com.co", "MLU": "mercadolibre.com.uy",
+    "MPE": "mercadolibre.com.pe", "MEC": "mercadolibre.com.ec", "MLV": "mercadolibre.com.ve",
+}  # fmt: skip
+# Publicación concreta dentro de un link de catálogo: "#...&wid=MLM123" o "pdp_filters=item_id:MLM123".
+_LISTING_PARAM_RE = re.compile(rf"(?:\bWID=|ITEM_ID[:=])({_SITE_RE})-?(\d{{6,}})")
 _JSON_LD_RE = re.compile(
     r"<script[^>]*type=[\"']application/ld\+json[\"'][^>]*>(.*?)</script>",
     re.IGNORECASE | re.DOTALL,
@@ -60,13 +70,62 @@ _PREVIOUS_PRICE_MARK = "andes-money-amount--previous"
 # ---------------------------------------------------------------------------
 
 
+def _id_candidates(url: str) -> list[tuple[str, str]]:
+    """IDs encontrados en la URL, en orden de preferencia, con su tipo ('item' o 'product').
+
+    1. La publicación concreta (``wid=`` o ``item_id:``) que comparte la app de ML.
+    2. El producto de catálogo (``/p/MLM123``).
+    3. Cualquier otro ID de publicación (``MLM-123``).
+    """
+    upper = unquote(url or "").upper()
+    found: list[tuple[str, str]] = []
+    for regex, kind in (
+        (_LISTING_PARAM_RE, "item"),
+        (_CATALOG_ID_RE, "product"),
+        (_ITEM_ID_RE, "item"),
+    ):
+        match = regex.search(upper)
+        if match:
+            ml_id = f"{match.group(1)}{match.group(2)}"
+            if ml_id not in (i for i, _ in found):
+                found.append((ml_id, kind))
+    return found
+
+
 def extract_ml_id(url: str) -> str:
-    """Extrae el ID de catálogo (/p/MLM12345) o de publicación (MLM-12345)."""
-    upper = (url or "").upper()
-    match = _CATALOG_ID_RE.search(upper) or _ITEM_ID_RE.search(upper)
-    if not match:
+    """ID principal de la URL: publicación concreta si la hay; si no, catálogo o publicación."""
+    candidates = _id_candidates(url)
+    if not candidates:
         raise ValueError("No se encontró un ID válido de Mercado Libre en la URL.")
-    return f"{match.group(1)}{match.group(2)}"
+    return candidates[0][0]
+
+
+def is_short_link(url: str) -> bool:
+    """Links cortos del botón "Compartir" (meli.la/xxxx, mercadolibre.com/sec/xxxx)."""
+    parts = urlparse((url or "").strip())
+    host = (parts.hostname or "").lower()
+    return host == "meli.la" or (
+        host.endswith("mercadolibre.com") and parts.path.lower().startswith("/sec/")
+    )
+
+
+async def resolve_short_link(url: str, http: HttpClient, max_hops: int = 3) -> str:
+    """Sigue las redirecciones de un link corto hasta una URL con ID de producto.
+
+    Se resuelve salto a salto (sin seguir la última redirección) porque Mercado Libre
+    termina mandando las peticiones automáticas a una página de verificación anti-bot.
+    """
+    current = url.strip()
+    for _ in range(max_hops):
+        if _id_candidates(current):
+            return current
+        resp = await http.get(current, headers=HEADERS, timeout=15.0, follow_redirects=False)
+        if not resp.location:
+            break
+        current = urljoin(current, resp.location)
+    if not _id_candidates(current):
+        raise ValueError("No se pudo resolver el link corto de Mercado Libre a un producto.")
+    return current
 
 
 def is_catalog_url(url: str) -> bool:
@@ -186,8 +245,9 @@ def _parse_product_html(html: str, ml_id: str) -> dict[str, Any]:
 
     if price is None:
         raise RuntimeError(
-            "No se pudo extraer el precio (posible bloqueo anti-bot o cambio de layout). "
-            "Configura MELI_ACCESS_TOKEN o usa Playwright."
+            "No se pudo extraer el precio de la página (Mercado Libre bloquea la lectura "
+            "automática o cambió el diseño). Conecta tu cuenta de Mercado Libre en el dashboard "
+            "para usar la API oficial."
         )
 
     return {
@@ -199,22 +259,27 @@ def _parse_product_html(html: str, ml_id: str) -> dict[str, Any]:
 
 
 async def _fetch_via_api(
-    http: HttpClient, url: str, ml_id: str, token: str
-) -> dict[str, Any] | None:
-    """Consulta la API oficial. Devuelve None si no responde 200 para usar el fallback."""
-    catalog = is_catalog_url(url)
-    endpoint = f"{MELI_API_BASE}/{'products' if catalog else 'items'}/{ml_id}"
+    http: HttpClient, url: str, ml_id: str, kind: str, token: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Consulta la API oficial. Devuelve (datos, None) o (None, descripción del error)."""
+    path = f"{'products' if kind == 'product' else 'items'}/{ml_id}"
     try:
-        resp = await http.get(endpoint, headers={"Authorization": f"Bearer {token}"}, timeout=15.0)
+        resp = await http.get(
+            f"{MELI_API_BASE}/{path}", headers={"Authorization": f"Bearer {token}"}, timeout=15.0
+        )
     except Exception as exc:  # noqa: BLE001 - cualquier fallo de red activa el fallback
         logger.warning("API de ML no disponible para %s: %s", ml_id, exc)
-        return None
+        return None, f"{path}: {exc}"
     if resp.status != 200:
-        logger.warning("API de ML respondió %s para %s; usando scraping.", resp.status, ml_id)
-        return None
+        try:
+            detail = resp.json().get("message") or ""
+        except ValueError:
+            detail = ""
+        logger.warning("API de ML respondió %s para %s: %s", resp.status, path, detail)
+        return None, f"{path} → HTTP {resp.status}" + (f" ({detail})" if detail else "")
 
     data = resp.json()
-    if catalog:
+    if kind == "product":
         buy_box = data.get("buy_box_winner") or {}
         price = _to_float(buy_box.get("price"))
         original = _to_float(buy_box.get("original_price"))
@@ -226,7 +291,7 @@ async def _fetch_via_api(
         currency = data.get("currency_id", "MXN")
         title = data.get("title", ml_id)
     if price is None:
-        return None
+        return None, f"{path}: la respuesta no trae precio"
 
     return {
         "id": ml_id,
@@ -235,23 +300,49 @@ async def _fetch_via_api(
         "currency": currency,
         "price": price,
         "original_price": original if (original and original > price) else None,
-    }
+    }, None
 
 
 async def fetch_ml_product(url: str, http: HttpClient, token: str | None = None) -> dict[str, Any]:
     """Obtiene datos del producto vía API oficial (si hay token) o scraping HTML."""
     url = (url or "").strip()
-    ml_id = extract_ml_id(url)
+    bare = _BARE_ID_RE.match(url)
+    if bare:
+        # Un ID suelto puede ser de publicación o de catálogo: se prueban ambos endpoints.
+        site, number = bare.group(1).upper(), bare.group(2)
+        ml_id = f"{site}{number}"
+        domain = SITE_DOMAINS.get(site, "mercadolibre.com")
+        url = f"https://articulo.{domain}/{site}-{number}"
+        candidates = [(ml_id, "item"), (ml_id, "product")]
+    else:
+        if is_short_link(url):
+            url = await resolve_short_link(url, http)
+        candidates = _id_candidates(url)
+    if not candidates:
+        raise ValueError("No se encontró un ID válido de Mercado Libre en la URL.")
+    primary_id = candidates[0][0]  # ID estable con el que se guarda el historial
 
+    api_errors: list[str] = []
     if token:
-        api_data = await _fetch_via_api(http, url, ml_id, token.strip())
-        if api_data:
-            return api_data
+        for ml_id, kind in candidates:
+            data, error = await _fetch_via_api(http, url, ml_id, kind, token.strip())
+            if data:
+                return {**data, "id": primary_id}
+            api_errors.append(error or ml_id)
 
-    resp = await http.get(url, headers=HEADERS, timeout=20.0)
-    resp.raise_for_status()
-    parsed = _parse_product_html(resp.text, ml_id)
-    return {"id": ml_id, "url": resp.url, **parsed}
+    try:
+        resp = await http.get(url, headers=HEADERS, timeout=20.0)
+        resp.raise_for_status()
+        parsed = _parse_product_html(resp.text, primary_id)
+    except Exception as exc:
+        if api_errors:
+            raise RuntimeError(
+                "La API de Mercado Libre no devolvió el precio ("
+                + "; ".join(api_errors)
+                + ") y la página bloquea la lectura automática."
+            ) from exc
+        raise
+    return {"id": primary_id, "url": resp.url, **parsed}
 
 
 # ---------------------------------------------------------------------------
