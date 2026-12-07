@@ -80,11 +80,18 @@ class MeliAuth:
         payload = f"{int(now or time.time())}.{secrets.token_urlsafe(16)}"
         return f"{payload}.{self._sign(payload)}"
 
-    def check_state(self, state: str, cookie_state: str | None, now: float | None = None) -> None:
-        if not state or not cookie_state or not hmac.compare_digest(state, cookie_state):
+    def check_state(
+        self, state: str, cookie_state: str | None = None, now: float | None = None
+    ) -> None:
+        """Valida firma y vigencia del state.
+
+        La cookie es opcional: en Android el callback puede abrirse en el navegador interno
+        de la app de Mercado Libre, donde no existe. Si viene y no coincide, se rechaza.
+        """
+        if cookie_state and not hmac.compare_digest(state or "", cookie_state):
             raise MeliAuthError("El parámetro state no coincide (posible CSRF o sesión vencida).")
         try:
-            ts, nonce, sig = state.split(".")
+            ts, nonce, sig = (state or "").split(".")
             issued = int(ts)
         except ValueError as exc:
             raise MeliAuthError("state mal formado") from exc
@@ -92,6 +99,18 @@ class MeliAuth:
             raise MeliAuthError("Firma de state inválida")
         if (now or time.time()) - issued > STATE_TTL_SECONDS:
             raise MeliAuthError("La autorización tardó demasiado; vuelve a intentarlo.")
+
+    async def issue_state(self) -> str:
+        state = self.new_state()
+        await self.storage.save_oauth_state(state)
+        return state
+
+    async def verify_state(self, state: str, cookie_state: str | None = None) -> None:
+        self.check_state(state, cookie_state)
+        if not await self.storage.consume_oauth_state(state):
+            raise MeliAuthError(
+                "Este enlace de autorización ya se usó o no es válido; vuelve a conectar."
+            )
 
     # -- flujo OAuth --------------------------------------------------------------
 

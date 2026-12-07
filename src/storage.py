@@ -10,7 +10,7 @@ Ambos exponen la misma interfaz async mínima (``execute``, ``fetch_all``, ``bat
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -234,3 +234,18 @@ class Storage:
             await self.backend.execute("DELETE FROM oauth_tokens WHERE provider = ?", (provider,))
             > 0
         )
+
+    # -- state del OAuth (anti-CSRF, un solo uso) -------------------------------
+
+    async def save_oauth_state(self, state: str) -> None:
+        cutoff = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+        await self.backend.batch(
+            [
+                ("DELETE FROM oauth_states WHERE created_at < ?", (cutoff,)),
+                ("INSERT INTO oauth_states (state, created_at) VALUES (?, ?)", (state, _now_iso())),
+            ]
+        )
+
+    async def consume_oauth_state(self, state: str) -> bool:
+        """Borra el state y dice si existía: un mismo state no sirve dos veces."""
+        return await self.backend.execute("DELETE FROM oauth_states WHERE state = ?", (state,)) > 0

@@ -228,7 +228,7 @@ async def meli_connect(request: Request, svc: ServicesDep):
             status_code=400,
             detail="Configura MELI_CLIENT_ID y MELI_CLIENT_SECRET para conectar Mercado Libre.",
         )
-    state = svc.meli.new_state()
+    state = await svc.meli.issue_state()
     response = RedirectResponse(
         svc.meli.authorization_url(_meli_redirect_uri(request, svc), state), status_code=302
     )
@@ -262,7 +262,7 @@ async def meli_callback(
     if error:
         return back_to_dashboard("error", error_description or error)
     try:
-        svc.meli.check_state(state, request.cookies.get(MELI_STATE_COOKIE))
+        await svc.meli.verify_state(state, request.cookies.get(MELI_STATE_COOKIE))
         if not code:
             raise MeliAuthError("Mercado Libre no devolvió el código de autorización.")
         await svc.meli.exchange_code(code, _meli_redirect_uri(request, svc))

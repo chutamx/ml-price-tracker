@@ -44,8 +44,7 @@ async def test_state_roundtrip_and_rejections(storage):
     auth, _ = make_auth(storage)
     state = auth.new_state()
     auth.check_state(state, state)
-    with pytest.raises(MeliAuthError, match="no coincide"):
-        auth.check_state(state, None)
+    auth.check_state(state, None)  # sin cookie (otro navegador): se valida firma y vigencia
     with pytest.raises(MeliAuthError, match="no coincide"):
         auth.check_state(state, auth.new_state())
     forged = state.rsplit(".", 1)[0] + ".firmafalsa"
@@ -287,6 +286,34 @@ def test_callback_rejects_bad_state_and_ml_errors(worker_env):
             follow_redirects=False,
         )
         assert "código" in parse_qs(urlparse(res.headers["location"]).query)["msg"][0]
+
+
+def test_callback_in_another_browser_without_cookie(worker_env):
+    """Reproduce Android: se inicia en el navegador y vuelve en el de la app de ML."""
+    env, _ = worker_env
+    with client_for(env) as browser:
+        location = browser.get("/api/meli/connect", follow_redirects=False).headers["location"]
+    state = parse_qs(urlparse(location).query)["state"][0]
+    with client_for(env) as ml_app_webview:  # sin la cookie del primer navegador
+        res = ml_app_webview.get(
+            "/api/meli/callback", params={"code": "TG-code", "state": state}, follow_redirects=False
+        )
+        assert res.headers["location"] == "/?meli=connected"
+        # El state es de un solo uso: repetir el callback falla.
+        again = ml_app_webview.get(
+            "/api/meli/callback", params={"code": "TG-code", "state": state}, follow_redirects=False
+        )
+        assert "ya se usó" in parse_qs(urlparse(again.headers["location"]).query)["msg"][0]
+
+
+async def test_signed_but_never_issued_state_is_rejected(storage):
+    auth, _ = make_auth(storage)
+    with pytest.raises(MeliAuthError, match="ya se usó o no es válido"):
+        await auth.verify_state(auth.new_state())  # firmado, pero nunca guardado en el servidor
+    issued = await auth.issue_state()
+    await auth.verify_state(issued)
+    with pytest.raises(MeliAuthError, match="ya se usó"):
+        await auth.verify_state(issued)
 
 
 def test_connect_requires_credentials():
