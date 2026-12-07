@@ -258,40 +258,88 @@ def _parse_product_html(html: str, ml_id: str) -> dict[str, Any]:
     }
 
 
-async def _fetch_via_api(
-    http: HttpClient, url: str, ml_id: str, kind: str, token: str
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Consulta la API oficial. Devuelve (datos, None) o (None, descripción del error)."""
-    path = f"{'products' if kind == 'product' else 'items'}/{ml_id}"
+async def _api_get(http: HttpClient, path: str, token: str) -> tuple[Any | None, str | None]:
+    """GET a la API oficial. Devuelve (json, None) o (None, descripción del error)."""
     try:
         resp = await http.get(
             f"{MELI_API_BASE}/{path}", headers={"Authorization": f"Bearer {token}"}, timeout=15.0
         )
     except Exception as exc:  # noqa: BLE001 - cualquier fallo de red activa el fallback
-        logger.warning("API de ML no disponible para %s: %s", ml_id, exc)
+        logger.warning("API de ML no disponible (%s): %s", path, exc)
         return None, f"{path}: {exc}"
     if resp.status != 200:
         try:
             detail = resp.json().get("message") or ""
-        except ValueError:
+        except (ValueError, AttributeError):
             detail = ""
         logger.warning("API de ML respondió %s para %s: %s", resp.status, path, detail)
         return None, f"{path} → HTTP {resp.status}" + (f" ({detail})" if detail else "")
+    try:
+        return resp.json(), None
+    except ValueError:
+        return None, f"{path}: respuesta no es JSON"
 
-    data = resp.json()
+
+def _price_fields(obj: dict[str, Any]) -> tuple[float | None, float | None, str]:
+    price = _to_float(obj.get("price"))
+    original = _to_float(obj.get("original_price"))
+    return price, original, obj.get("currency_id") or "MXN"
+
+
+async def _catalog_offer(
+    http: HttpClient, product_id: str, token: str, product: dict[str, Any], listing_id: str | None
+) -> tuple[tuple[float, float | None, str] | None, str | None]:
+    """Precio de un producto de catálogo.
+
+    Orden: ganador de la buy box → publicaciones del catálogo (/products/{id}/items), la
+    compartida si aparece o la más barata → rango de precios de la buy box (mínimo).
+    """
+    price, original, currency = _price_fields(product.get("buy_box_winner") or {})
+    if price is not None:
+        return (price, original, currency), None
+
+    listing, error = await _api_get(http, f"products/{product_id}/items", token)
+    offers = [
+        o for o in (listing or {}).get("results") or [] if _to_float(o.get("price")) is not None
+    ]
+    if offers:
+        chosen = next((o for o in offers if o.get("item_id") == listing_id), None)
+        chosen = chosen or min(offers, key=lambda o: _to_float(o.get("price")) or 0.0)
+        price, original, currency = _price_fields(chosen)
+        return (price, original, currency), None  # type: ignore[return-value]
+
+    price_range = (product.get("buy_box_winner_price_range") or {}).get("min") or {}
+    price, _, currency = _price_fields(price_range)
+    if price is not None:
+        return (price, None, currency), None
+    return None, error or f"products/{product_id}/items: sin publicaciones con precio"
+
+
+async def _fetch_via_api(
+    http: HttpClient,
+    url: str,
+    ml_id: str,
+    kind: str,
+    token: str,
+    listing_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Consulta la API oficial. Devuelve (datos, None) o (None, descripción del error)."""
+    path = f"{'products' if kind == 'product' else 'items'}/{ml_id}"
+    data, error = await _api_get(http, path, token)
+    if data is None:
+        return None, error
+
     if kind == "product":
-        buy_box = data.get("buy_box_winner") or {}
-        price = _to_float(buy_box.get("price"))
-        original = _to_float(buy_box.get("original_price"))
-        currency = buy_box.get("currency_id", "MXN")
+        offer, error = await _catalog_offer(http, ml_id, token, data, listing_id)
+        if offer is None:
+            return None, f"{path}: sin precio ({error})"
+        price, original, currency = offer
         title = data.get("name", ml_id)
     else:
-        price = _to_float(data.get("price"))
-        original = _to_float(data.get("original_price"))
-        currency = data.get("currency_id", "MXN")
+        price, original, currency = _price_fields(data)
         title = data.get("title", ml_id)
-    if price is None:
-        return None, f"{path}: la respuesta no trae precio"
+        if price is None:
+            return None, f"{path}: la respuesta no trae precio"
 
     return {
         "id": ml_id,
@@ -324,8 +372,9 @@ async def fetch_ml_product(url: str, http: HttpClient, token: str | None = None)
 
     api_errors: list[str] = []
     if token:
+        listing_id = next((i for i, k in candidates if k == "item"), None)
         for ml_id, kind in candidates:
-            data, error = await _fetch_via_api(http, url, ml_id, kind, token.strip())
+            data, error = await _fetch_via_api(http, url, ml_id, kind, token.strip(), listing_id)
             if data:
                 return {**data, "id": primary_id}
             api_errors.append(error or ml_id)

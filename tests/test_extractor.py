@@ -262,3 +262,93 @@ async def test_bare_id_without_token_scrapes_built_url(product_html):
     product = await fetch_ml_product("MLA123456789", http)
     assert http.calls[0][0] == "https://articulo.mercadolibre.com.ar/MLA-123456789"
     assert product["id"] == "MLA123456789"
+
+
+# -- Catálogo sin buy box: /products/{id}/items y rango de precios --------------------
+
+PRODUCT_ITEMS_API = "https://api.mercadolibre.com/products/MLM39394582/items"
+ITEM_FORBIDDEN = (403, {"message": "Access to the requested resource is forbidden"})
+NO_BUY_BOX = (200, {"name": "Audífonos (catálogo)", "buy_box_winner": None})
+
+
+async def test_catalog_items_prefers_shared_listing():
+    http = FakeHttp(
+        {
+            SHORT: (301, "", LONG),
+            ITEM_API: ITEM_FORBIDDEN,  # ML ya no deja leer publicaciones de terceros
+            PRODUCT_API: NO_BUY_BOX,
+            PRODUCT_ITEMS_API: (
+                200,
+                {
+                    "results": [
+                        {"item_id": "MLM1", "price": 999, "currency_id": "MXN"},
+                        {
+                            "item_id": "MLM4262513208",
+                            "price": 1299,
+                            "original_price": 1999,
+                            "currency_id": "MXN",
+                        },
+                    ]
+                },
+            ),
+        }
+    )
+    product = await fetch_ml_product(SHORT, http, token="t")
+    assert product["id"] == "MLM4262513208"
+    assert (product["price"], product["original_price"]) == (1299.0, 1999.0)
+    assert product["title"] == "Audífonos (catálogo)"
+
+
+async def test_catalog_items_cheapest_when_listing_absent():
+    http = FakeHttp(
+        {
+            "https://api.mercadolibre.com/items/MLM39394582": (404, {"message": "not found"}),
+            PRODUCT_API: NO_BUY_BOX,
+            PRODUCT_ITEMS_API: (
+                200,
+                {
+                    "results": [
+                        {"item_id": "A", "price": 1500},
+                        {"item_id": "B", "price": 1100},
+                        {"item_id": "C"},
+                    ]
+                },
+            ),
+        }
+    )
+    assert (await fetch_ml_product("MLM39394582", http, token="t"))["price"] == 1100.0
+
+
+async def test_catalog_price_range_fallback():
+    product_body = {
+        "name": "Catálogo",
+        "buy_box_winner": None,
+        "buy_box_winner_price_range": {
+            "min": {"price": 1049, "currency_id": "MXN"},
+            "max": {"price": 1399},
+        },
+    }
+    http = FakeHttp(
+        {
+            "https://api.mercadolibre.com/items/MLM39394582": (404, {}),
+            PRODUCT_API: (200, product_body),
+            PRODUCT_ITEMS_API: (403, {"message": "forbidden"}),
+        }
+    )
+    product = await fetch_ml_product("MLM39394582", http, token="t")
+    assert product["price"] == 1049.0 and product["original_price"] is None
+
+
+async def test_catalog_without_any_price_reports_items_error():
+    http = FakeHttp(
+        {
+            SHORT: (301, "", LONG),
+            ITEM_API: ITEM_FORBIDDEN,
+            PRODUCT_API: NO_BUY_BOX,
+            PRODUCT_ITEMS_API: (403, {"message": "At least one policy returned UNAUTHORIZED."}),
+            "*": (200, "<html>account verification</html>"),
+        }
+    )
+    with pytest.raises(RuntimeError) as exc:
+        await fetch_ml_product(SHORT, http, token="t")
+    assert "products/MLM39394582/items → HTTP 403" in str(exc.value)
