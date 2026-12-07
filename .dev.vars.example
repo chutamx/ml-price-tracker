@@ -1,0 +1,10 @@
+# Variables para `pywrangler dev` (copia este archivo a .dev.vars; .dev.vars está en .gitignore).
+# Nunca subas valores reales al repositorio.
+
+# App de Mercado Libre (opcional): https://developers.mercadolibre.com.mx/
+MELI_CLIENT_ID=""
+MELI_CLIENT_SECRET=""
+
+# Validación del JWT de Cloudflare Access (opcional)
+# ACCESS_TEAM_DOMAIN="tu-equipo.cloudflareaccess.com"
+# ACCESS_AUD="tag-de-audiencia-de-la-app"

@@ -56,6 +56,13 @@
       <span id="userBox" class="muted"></span>
     </div>
 
+    <div class="notice info" style="margin-top:0;">
+      ⏸️ <strong>Proyecto en pausa.</strong> Mercado Libre no entrega precios de publicaciones de terceros a
+      apps no certificadas, así que el rastreo de productos reales no funciona por ahora. Prueba las
+      <strong>demos</strong> para ver el motor de veredictos.
+      <a href="https://github.com/chutamx/ml-price-tracker/blob/HEAD/docs/FINDINGS.md" target="_blank" rel="noopener noreferrer">Ver hallazgos</a>
+    </div>
+
     <div class="card">
       <div class="row">
         <input id="urlInput" type="text" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="URL, link compartido (meli.la/…) o ID (MLM4262513208)" />
@@ -318,7 +325,7 @@
         text.innerHTML = (st.source === "static"
           ? "Usando <code>MELI_ACCESS_TOKEN</code> fijo: caduca a las 6 horas. "
           : "Para rastrear productos reales hace falta la API oficial. ")
-          + "Configura <code>MELI_CLIENT_ID</code> y <code>MELI_CLIENT_SECRET</code> (ver README)." + redirect;
+          + "Configura <code>MELI_CLIENT_ID</code> y <code>MELI_CLIENT_SECRET</code> (ver docs/DEPLOY.md)." + redirect;
       }
     }
 
