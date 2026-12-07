@@ -11,6 +11,7 @@ válido de Cloudflare Access (ver access.py); si no, se responde 401/403.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from urllib.parse import urlencode
 
@@ -34,6 +35,7 @@ class Services:
     max_refresh: int | None = None
     access_team_domain: str | None = None
     access_aud: str | None = None
+    read_only: bool = False
     meli_client_id: str | None = None
     meli_client_secret: str | None = None
     meli_redirect_uri: str | None = None
@@ -66,6 +68,10 @@ def _env_value(env: object, name: str, default: str | None = None) -> str | None
     return default if value is None else str(value)
 
 
+def is_truthy(value: str | None) -> bool:
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def services_from_worker_env(env: object) -> Services:
     max_refresh = _env_value(env, "MAX_REFRESH_PER_RUN", "40")
     return Services(
@@ -76,6 +82,7 @@ def services_from_worker_env(env: object) -> Services:
         max_refresh=int(max_refresh) if max_refresh else None,
         access_team_domain=_env_value(env, "ACCESS_TEAM_DOMAIN") or None,
         access_aud=_env_value(env, "ACCESS_AUD") or None,
+        read_only=is_truthy(_env_value(env, "READ_ONLY")),
         meli_client_id=_env_value(env, "MELI_CLIENT_ID"),
         meli_client_secret=_env_value(env, "MELI_CLIENT_SECRET"),
         meli_redirect_uri=_env_value(env, "MELI_REDIRECT_URI") or None,
@@ -95,6 +102,20 @@ def get_services(request: Request) -> Services:
 
 
 ServicesDep = Annotated[Services, Depends(get_services)]
+
+READ_ONLY_DETAIL = (
+    "Modo demostración (solo lectura): esta instancia pública no permite agregar, actualizar ni "
+    "borrar productos, ni conectar cuentas de Mercado Libre. Prueba las demos."
+)
+
+
+async def require_writable(svc: ServicesDep) -> None:
+    """Bloquea las operaciones de escritura cuando READ_ONLY está activo (instancia pública)."""
+    if svc.read_only:
+        raise HTTPException(status_code=403, detail=READ_ONLY_DETAIL)
+
+
+Writable = Depends(require_writable)
 
 
 async def require_access(request: Request, svc: ServicesDep) -> None:
@@ -136,10 +157,11 @@ async def api_me(request: Request, svc: ServicesDep):
     return {
         "user": request.state.user,
         "access_enabled": bool(svc.access_team_domain and svc.access_aud),
+        "read_only": svc.read_only,
     }
 
 
-@app.post("/api/track")
+@app.post("/api/track", dependencies=[Writable])
 async def track_url(req: TrackRequest, svc: ServicesDep):
     try:
         token = await svc.meli.get_access_token()
@@ -165,7 +187,7 @@ async def api_get_product(product_id: str, svc: ServicesDep):
     return report
 
 
-@app.post("/api/products/{product_id}/refresh")
+@app.post("/api/products/{product_id}/refresh", dependencies=[Writable])
 async def api_refresh_product(product_id: str, svc: ServicesDep):
     product = await svc.storage.get_product(product_id)
     if not product:
@@ -181,14 +203,14 @@ async def api_refresh_product(product_id: str, svc: ServicesDep):
     return await tracker.get_product_report(svc.storage, product_id)
 
 
-@app.delete("/api/products/{product_id}")
+@app.delete("/api/products/{product_id}", dependencies=[Writable])
 async def api_delete_product(product_id: str, svc: ServicesDep):
     if not await svc.storage.delete_product(product_id):
         raise HTTPException(status_code=404, detail="Producto no encontrado")
     return {"deleted": product_id}
 
 
-@app.post("/api/refresh-all")
+@app.post("/api/refresh-all", dependencies=[Writable])
 async def api_refresh_all(svc: ServicesDep):
     token = await svc.meli.get_access_token()
     return await tracker.refresh_all_products(
@@ -200,6 +222,16 @@ async def api_refresh_all(svc: ServicesDep):
 async def api_demo(scenario: str, svc: ServicesDep):
     if scenario not in tracker.DEMO_SCENARIOS:
         raise HTTPException(status_code=400, detail="Escenario inválido")
+    if svc.read_only:
+        # En la instancia pública no se regenera la demo en cada clic (evita escrituras masivas):
+        # solo si no existe o si su último dato tiene más de un día.
+        demo_id = tracker.demo_points(scenario)[0]["id"]
+        report = await tracker.get_product_report(svc.storage, demo_id)
+        if report and report["history"]:
+            last = datetime.fromisoformat(report["history"][-1]["recorded_at"])
+            last = last if last.tzinfo else last.replace(tzinfo=UTC)
+            if datetime.now(UTC) - last < timedelta(days=1):
+                return report
     product_id = await tracker.seed_demo_data(svc.storage, scenario)
     return await tracker.get_product_report(svc.storage, product_id)
 
@@ -221,7 +253,7 @@ async def meli_status(request: Request, svc: ServicesDep):
     return {**await svc.meli.status(), "redirect_uri": _meli_redirect_uri(request, svc)}
 
 
-@app.get("/api/meli/connect")
+@app.get("/api/meli/connect", dependencies=[Writable])
 async def meli_connect(request: Request, svc: ServicesDep):
     if not svc.meli.configured:
         raise HTTPException(
@@ -244,7 +276,7 @@ async def meli_connect(request: Request, svc: ServicesDep):
     return response
 
 
-@app.get("/api/meli/callback", name="meli_callback")
+@app.get("/api/meli/callback", name="meli_callback", dependencies=[Writable])
 async def meli_callback(
     request: Request,
     svc: ServicesDep,
@@ -271,6 +303,6 @@ async def meli_callback(
     return back_to_dashboard("connected")
 
 
-@app.post("/api/meli/disconnect")
+@app.post("/api/meli/disconnect", dependencies=[Writable])
 async def meli_disconnect(svc: ServicesDep):
     return {"disconnected": await svc.meli.disconnect()}

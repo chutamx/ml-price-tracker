@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
 import tracker
-from app import Services, app
+from app import Services, app, is_truthy
 from http_client import HttpxClient
 from storage import SQLiteBackend, Storage
 
@@ -38,6 +38,7 @@ def build_services() -> Services:
         http=HttpxClient(),
         token=os.getenv("MELI_ACCESS_TOKEN", "").strip() or None,
         refresh_delay=_env_float("REFRESH_DELAY_SECONDS", 2.0),
+        read_only=is_truthy(os.getenv("READ_ONLY")),
         meli_client_id=os.getenv("MELI_CLIENT_ID"),
         meli_client_secret=os.getenv("MELI_CLIENT_SECRET"),
         meli_redirect_uri=os.getenv("MELI_REDIRECT_URI") or None,

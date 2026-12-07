@@ -39,7 +39,10 @@
   "vars": {
     "REFRESH_DELAY_SECONDS": "2",
     // Tope por ejecución del cron (límite de subrequests del plan Free: 50).
-    "MAX_REFRESH_PER_RUN": "40"
+    "MAX_REFRESH_PER_RUN": "40",
+    // Instancia pública de portafolio: solo lectura. Las demos funcionan; agregar, actualizar o
+    // borrar productos y conectar cuentas de Mercado Libre responde 403. Pon "0" para desactivarlo.
+    "READ_ONLY": "1"
   },
 
   "observability": {

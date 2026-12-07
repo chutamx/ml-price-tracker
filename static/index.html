@@ -46,6 +46,8 @@
     a { color: #93c5fd; }
     .chart-wrap { position: relative; height: 320px; }
     code { background: var(--bg); padding: 2px 6px; border-radius: 4px; font-size: 0.85rem; word-break: break-all; }
+    body.read-only .write-only { display: none !important; }
+    input:disabled, button:disabled { opacity: 0.5; cursor: not-allowed; }
     .notice { padding: 10px 12px; border-radius: 8px; margin: 12px 0; }
   </style>
 </head>
@@ -72,10 +74,14 @@
         <button class="secondary" onclick="loadDemo('fake_bf')">Demo: Trampa Black Friday</button>
         <button class="secondary" onclick="loadDemo('real_deal')">Demo: Oferta Real</button>
       </div>
+      <p id="readOnlyNote" class="muted" style="display:none; margin-bottom:0;">
+        🔒 Modo demostración: esta instancia pública es de solo lectura. Las demos generan 60 días de
+        precios sintéticos para mostrar cómo funciona el motor de veredictos.
+      </p>
       <div id="errorBox" class="error"></div>
     </div>
 
-    <div class="card" id="meliCard">
+    <div class="card write-only" id="meliCard">
       <div class="row" style="justify-content:space-between;">
         <h2 style="margin:0;">Conexión con Mercado Libre</h2>
         <span id="meliBadge" class="badge neutral">…</span>
@@ -94,7 +100,7 @@
       <div class="metrics" id="metricsGrid"></div>
       <ul id="reasonsList"></ul>
       <div class="chart-wrap"><canvas id="priceChart"></canvas></div>
-      <div class="row" style="margin-top: 14px;">
+      <div class="row write-only" style="margin-top: 14px;">
         <button class="secondary" id="refreshBtn" onclick="refreshCurrent()">Actualizar precio ahora</button>
         <button class="danger-btn" onclick="deleteCurrent()">Dejar de monitorear</button>
       </div>
@@ -283,6 +289,14 @@
     async function loadUser() {
       try {
         const me = await api("/api/me");
+        if (me.read_only) {
+          document.body.classList.add("read-only");
+          const input = document.getElementById("urlInput");
+          input.disabled = true;
+          input.placeholder = "Solo lectura: agregar productos está deshabilitado";
+          document.getElementById("trackBtn").disabled = true;
+          document.getElementById("readOnlyNote").style.display = "";
+        }
         if (me.user) {
           document.getElementById("userBox").innerHTML =
             `👤 ${esc(me.user)} · <a href="/cdn-cgi/access/logout">Cerrar sesión</a>`;

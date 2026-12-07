@@ -46,6 +46,8 @@ apps (even with a valid user token), and its website blocks automated reads from
 - **Conexión OAuth con Mercado Libre** desde el dashboard, con renovación automática del token.
 - **Login con Cloudflare Access** y verificación del JWT dentro del Worker.
 - **Doble runtime:** el mismo código corre con `uvicorn` + SQLite o en Cloudflare Workers + D1.
+- **Modo demostración** (`READ_ONLY`): la instancia pública solo permite ver y generar demos; todas
+  las operaciones de escritura responden 403 ([detalles](docs/DEPLOY.md#9-modo-demostración-solo-lectura)).
 
 ## Lógica del veredicto
 

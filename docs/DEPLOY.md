@@ -123,6 +123,23 @@ pone un login delante (gratis hasta 50 usuarios). El cron no se ve afectado.
 | `MELI_REDIRECT_URI` | ambos | se calcula | Fuerza la Redirect URI del OAuth. |
 | `MELI_ACCESS_TOKEN` | ambos | — | Token fijo de respaldo. |
 | `ACCESS_TEAM_DOMAIN` / `ACCESS_AUD` | Worker | — | Validación del JWT de Access. |
+| `READ_ONLY` | ambos | `1` en `wrangler.jsonc` | Modo demostración (ver sección 9). |
 
 En el Worker, las variables no secretas van en `vars` de `wrangler.jsonc`. Para probar el Worker en
 local, copia `.dev.vars.example` a `.dev.vars`.
+
+## 9. Modo demostración (solo lectura)
+
+La instancia pública de portafolio corre con `"READ_ONLY": "1"` en los `vars` de `wrangler.jsonc`:
+
+- **Permitido:** ver el dashboard, los productos y su análisis, y generar las **demos**. Una demo
+  solo se regenera si no existe o si su último dato tiene más de un día, así que pulsarla muchas
+  veces no escribe en D1.
+- **Bloqueado (HTTP 403):** `POST /api/track`, `POST /api/products/{id}/refresh`,
+  `DELETE /api/products/{id}`, `POST /api/refresh-all` y todo el flujo `/api/meli/*` de conexión y
+  desconexión. Así nadie puede borrar datos ni conectar su cuenta de Mercado Libre a tu instancia.
+- El dashboard detecta el modo con `GET /api/me` (`"read_only": true`): deshabilita el campo de URL
+  y oculta la conexión con Mercado Libre y los botones de actualizar y borrar.
+
+Para tu propia instancia privada, pon `"READ_ONLY": "0"` (idealmente junto con Cloudflare Access).
+En local el modo está apagado salvo que definas `READ_ONLY=1`.

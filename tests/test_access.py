@@ -184,6 +184,7 @@ def test_api_requires_access_jwt(protected_env, key):
         assert c.get("/api/me", headers=headers).json() == {
             "user": "yo@example.com",
             "access_enabled": True,
+            "read_only": False,
         }
 
 
@@ -204,4 +205,8 @@ def test_incomplete_access_config_fails_closed():
 
 def test_without_access_config_api_is_open():
     with worker_client(SimpleNamespace(DB=FakeD1())) as c:
-        assert c.get("/api/me").json() == {"user": None, "access_enabled": False}
+        assert c.get("/api/me").json() == {
+            "user": None,
+            "access_enabled": False,
+            "read_only": False,
+        }
